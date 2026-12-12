@@ -15,6 +15,9 @@ const http = require("http");
 const zlib = require("zlib");
 const { spawn } = require("child_process");
 
+// Disable Chromium GPU hardware acceleration to prevent 0xC0000005 GPU process crashes on hybrid Windows drivers.
+app.disableHardwareAcceleration();
+
 // Prevent Windows Chromium occlusion tracker from throttling the always-on-top Voice Pill animations.
 if (process.platform === "win32") {
   app.commandLine.appendSwitch("disable-features", "CalculateNativeWinOcclusion");
@@ -39,6 +42,27 @@ let isQuitting = false;
 let registeredHotkeys = [];
 let hotkeyWatcherProc = null;
 
+function logMain(msg) {
+  try {
+    const logDir = app.getPath("userData");
+    fs.mkdirSync(logDir, { recursive: true });
+    fs.appendFileSync(
+      path.join(logDir, "main-debug.log"),
+      `[${new Date().toISOString()}] ${msg}\n`,
+      "utf8"
+    );
+  } catch {
+    // ignore logging failure
+  }
+}
+
+process.on("uncaughtException", (err) => {
+  logMain(`UNCAUGHT_EXCEPTION: ${err?.stack || err}`);
+});
+process.on("unhandledRejection", (reason) => {
+  logMain(`UNHANDLED_REJECTION: ${reason?.stack || reason}`);
+});
+
 function checkUrlReady(url) {
   return new Promise((resolve) => {
     const req = http.get(url, (res) => {
@@ -54,11 +78,19 @@ function checkUrlReady(url) {
 }
 
 function createTrayIcon() {
+  const iconIco = app.isPackaged
+    ? path.join(process.resourcesPath, "icon.ico")
+    : path.join(__dirname, "../assets/icon.ico");
+  if (fs.existsSync(iconIco)) {
+    return iconIco;
+  }
+
   const iconPng = app.isPackaged
     ? path.join(process.resourcesPath, "icon.png")
     : path.join(__dirname, "../assets/icon.png");
   if (fs.existsSync(iconPng)) {
-    return nativeImage.createFromPath(iconPng).resize({ width: 16, height: 16 });
+    const img = nativeImage.createFromPath(iconPng);
+    if (!img.isEmpty()) return img.resize({ width: 16, height: 16 });
   }
 
   const size = 16;
@@ -203,14 +235,17 @@ async function createMainWindow() {
     ? path.join(process.resourcesPath, "icon.ico")
     : path.join(__dirname, "../assets/icon.ico");
 
+  logMain(`createMainWindow: START_IN_TRAY=${START_IN_TRAY}, isPackaged=${app.isPackaged}, argv=${JSON.stringify(process.argv)}`);
+
   mainWindow = new BrowserWindow({
     width: 1320,
     height: 840,
     minWidth: 1080,
     minHeight: 700,
+    center: true,
     frame: false,
     backgroundColor: "#000000",
-    show: false,
+    show: !START_IN_TRAY,
     ...(fs.existsSync(iconIco) ? { icon: iconIco } : {}),
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
@@ -219,29 +254,41 @@ async function createMainWindow() {
     },
   });
 
+  mainWindow.webContents.on("did-fail-load", (_e, code, desc, url) => {
+    logMain(`mainWindow did-fail-load: ${code} ${desc} url=${url}`);
+  });
+  mainWindow.webContents.on("render-process-gone", (_e, details) => {
+    logMain(`mainWindow render-process-gone: ${JSON.stringify(details)}`);
+  });
+  mainWindow.webContents.on("console-message", (_e, level, message) => {
+    if (level >= 2) logMain(`renderer console[${level}]: ${message}`);
+  });
+
   mainWindow.once("ready-to-show", () => {
+    logMain("mainWindow ready-to-show fired");
     if (!START_IN_TRAY) {
-      mainWindow?.show();
-      mainWindow?.focus();
+      bringMainWindowToFront();
     }
   });
 
   const target = await resolveFrontendTarget("");
+  logMain(`resolveFrontendTarget: ${JSON.stringify(target)}`);
   if (target.type === "url") {
     await mainWindow.loadURL(target.value);
   } else {
     await mainWindow.loadFile(target.value);
   }
 
-  if (!START_IN_TRAY && mainWindow && !mainWindow.isVisible()) {
-    mainWindow.show();
-    mainWindow.focus();
+  if (!START_IN_TRAY && mainWindow) {
+    bringMainWindowToFront();
+    logMain(`mainWindow post-load isVisible=${mainWindow.isVisible()} bounds=${JSON.stringify(mainWindow.getBounds())}`);
   }
 
   mainWindow.on("close", (event) => {
     if (!isQuitting) {
       event.preventDefault();
       mainWindow.hide();
+      logMain("mainWindow hidden to tray on close");
     }
   });
 }
@@ -335,16 +382,27 @@ while ($true) {
   });
 }
 
+function bringMainWindowToFront() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.setAlwaysOnTop(true);
+  mainWindow.focus();
+  mainWindow.setAlwaysOnTop(false);
+}
+
 function setupTray() {
-  tray = new Tray(createTrayIcon());
-  tray.setToolTip("Voider — Ctrl+Shift+Space Voice Copilot");
+  try {
+    tray = new Tray(createTrayIcon());
+    tray.setToolTip("Voider — Ctrl+Shift+Space Voice Copilot");
+  } catch (err) {
+    logMain(`Tray creation failed: ${err?.message || err}`);
+    return;
+  }
   const contextMenu = Menu.buildFromTemplate([
     {
       label: "Open Voider Dashboard",
-      click: () => {
-        mainWindow?.show();
-        mainWindow?.focus();
-      },
+      click: () => bringMainWindowToFront(),
     },
     {
       label: "Voice Command Pill (Ctrl+Shift+Space)",
@@ -374,10 +432,8 @@ function setupTray() {
     },
   ]);
   tray.setContextMenu(contextMenu);
-  tray.on("double-click", () => {
-    mainWindow?.show();
-    mainWindow?.focus();
-  });
+  tray.on("click", () => bringMainWindowToFront());
+  tray.on("double-click", () => bringMainWindowToFront());
 }
 
 function setupIpc() {
@@ -404,8 +460,7 @@ function setupIpc() {
   ipcMain.handle("voider:hide-hud", () => hudWindow?.hide());
   ipcMain.handle("voider:open-dashboard", () => {
     hudWindow?.hide();
-    mainWindow?.show();
-    mainWindow?.focus();
+    bringMainWindowToFront();
   });
   ipcMain.handle("voider:quit", () => {
     isQuitting = true;
@@ -431,15 +486,17 @@ function setupIpc() {
 }
 
 if (gotSingleInstanceLock) {
-  app.on("second-instance", () => {
+  app.on("second-instance", (_event, argv) => {
+    logMain(`second-instance fired: argv=${JSON.stringify(argv)}, hasMainWindow=${Boolean(mainWindow)}`);
     if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
+      bringMainWindowToFront();
+    } else {
+      createMainWindow();
     }
   });
 
   app.whenReady().then(async () => {
+    logMain("app.whenReady started");
     session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
       if (permission === "media" || permission === "microphone") {
         callback(true);
