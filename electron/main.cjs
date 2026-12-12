@@ -219,6 +219,13 @@ async function createMainWindow() {
     },
   });
 
+  mainWindow.once("ready-to-show", () => {
+    if (!START_IN_TRAY) {
+      mainWindow?.show();
+      mainWindow?.focus();
+    }
+  });
+
   const target = await resolveFrontendTarget("");
   if (target.type === "url") {
     await mainWindow.loadURL(target.value);
@@ -226,11 +233,10 @@ async function createMainWindow() {
     await mainWindow.loadFile(target.value);
   }
 
-  mainWindow.once("ready-to-show", () => {
-    if (!START_IN_TRAY) {
-      mainWindow?.show();
-    }
-  });
+  if (!START_IN_TRAY && mainWindow && !mainWindow.isVisible()) {
+    mainWindow.show();
+    mainWindow.focus();
+  }
 
   mainWindow.on("close", (event) => {
     if (!isQuitting) {
@@ -449,10 +455,11 @@ if (gotSingleInstanceLock) {
       });
     }
 
-    await ensureBackendStarted();
+    const backendBoot = ensureBackendStarted();
     setupIpc();
     setupTray();
     await createMainWindow();
+    await backendBoot;
     await createHudWindow();
 
     const primaryOk = globalShortcut.register("CommandOrControl+Shift+Space", triggerVoiceHud);
