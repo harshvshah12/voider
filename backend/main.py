@@ -10,10 +10,10 @@ from pydantic import BaseModel
 from .auditor import audit_pc_settings, scan_windows_event_logs
 from .benchmark import get_benchmark_history, run_micro_benchmark
 from .config import (
-    GEMINI_MODEL,
     MODE_PROFILES,
     SESSION_TOKEN,
     get_gemini_api_key,
+    get_gemini_model,
     save_user_gemini_key,
 )
 from .db import add_whitelist, get_whitelist, init_db, list_reports, list_rollbacks, remove_whitelist
@@ -132,7 +132,7 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "service": "voider-core",
         "gemini_configured": bool(get_gemini_api_key()),
-        "gemini_model": GEMINI_MODEL,
+        "gemini_model": get_gemini_model(),
         "auth_required": bool(SESSION_TOKEN),
     }
 

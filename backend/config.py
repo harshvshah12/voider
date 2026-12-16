@@ -32,16 +32,15 @@ API_PORT = int(os.getenv("VOIDER_API_PORT", "18420"))
 SESSION_TOKEN = os.getenv("VOIDER_SESSION_TOKEN", "").strip()
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip().strip('"').strip("'")
-_raw_model = os.getenv("GEMINI_MODEL", "gemini-3-flash-preview").strip() or "gemini-3-flash-preview"
-GEMINI_MODEL = (
-    "gemini-3-flash-preview"
-    if _raw_model in {"gemini-3.8-flash", "gemini-2.5-flash", "gemini-flash-latest"}
-    else _raw_model
-)
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
 
 
 def get_gemini_api_key() -> str:
     return (os.getenv("GEMINI_API_KEY", "") or GEMINI_API_KEY).strip().strip('"').strip("'")
+
+
+def get_gemini_model() -> str:
+    return (os.getenv("GEMINI_MODEL", "") or GEMINI_MODEL).strip() or "gemini-3.8-flash"
 
 
 def save_user_gemini_key(api_key: str) -> None:

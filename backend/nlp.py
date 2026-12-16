@@ -8,7 +8,7 @@ import uuid
 import httpx
 
 from .auditor import audit_pc_settings, scan_windows_event_logs
-from .config import GEMINI_MODEL, MODE_PROFILES, get_gemini_api_key
+from .config import MODE_PROFILES, get_gemini_api_key, get_gemini_model
 from .db import log_command
 from .models import ActionPlan, ActionPlanItem, ChatTurn, DiagnosisFinding, NlpResponse
 from .optimizer import get_defender_status, scan_cleanable_caches
@@ -800,7 +800,8 @@ async def _query_gemini(
         },
     }
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    model = get_gemini_model()
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     api_key = get_gemini_api_key()
     async with httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.post(
@@ -808,7 +809,7 @@ async def _query_gemini(
             params={"key": api_key},
             json=payload,
         )
-        if resp.status_code in (404, 504) and GEMINI_MODEL != "gemini-3-flash-preview":
+        if resp.status_code in (404, 504) and model != "gemini-3-flash-preview":
             fallback_url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent"
             resp = await client.post(
                 fallback_url,
