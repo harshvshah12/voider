@@ -357,8 +357,9 @@ def test_gemini_38_flash_thinking_config(monkeypatch):
         async def __aexit__(self, exc_type, exc, tb):
             return False
 
-        async def post(self, url, params=None, json=None):
+        async def post(self, url, headers=None, params=None, json=None):
             captured["url"] = url
+            captured["headers"] = headers
             captured["params"] = params
             captured["json"] = json
             return _FakeResp()
@@ -372,7 +373,84 @@ def test_gemini_38_flash_thinking_config(monkeypatch):
     assert res.source == "gemini"
     assert res.transcript == "pc is slow"
     assert "gemini-3.8-flash:generateContent" in captured["url"]
+    assert captured["headers"] == {"x-goog-api-key": "test-key"}
+    assert captured["params"] is None
     gen_cfg = captured["json"]["generationConfig"]
     assert gen_cfg["thinkingConfig"] == {"thinkingLevel": "LOW"}
     assert "temperature" not in gen_cfg
+
+
+def test_gemini_503_fallback_and_key_redaction(monkeypatch):
+    import asyncio
+    import json as json_lib
+    from backend import nlp as nlp_mod
+
+    calls: list[tuple[str, dict]] = []
+
+    class _FallbackResp:
+        def __init__(self, status_code: int, payload_text: str):
+            self.status_code = status_code
+            self._payload_text = payload_text
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise nlp_mod.httpx.HTTPStatusError(
+                    f"Server error '{self.status_code}'",
+                    request=nlp_mod.httpx.Request("POST", "https://example.invalid/v1beta/models/test?key=should-never-leak"),
+                    response=nlp_mod.httpx.Response(self.status_code),
+                )
+
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": self._payload_text}]}}]}
+
+    class _FallbackAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, headers=None, params=None, json=None):
+            calls.append((url, json or {}))
+            if "gemini-3.8-flash" in url:
+                return _FallbackResp(503, "")
+            return _FallbackResp(
+                200,
+                json_lib.dumps(
+                    {
+                        "transcript": "fallback ok",
+                        "answer": "High RAM detected.",
+                        "intent": "diagnose",
+                        "auto_execute": False,
+                        "actions": [],
+                    }
+                ),
+            )
+
+    monkeypatch.setattr(nlp_mod, "get_gemini_model", lambda: "gemini-3.8-flash")
+    monkeypatch.setattr(nlp_mod, "get_gemini_api_key", lambda: "test-key")
+    monkeypatch.setattr(nlp_mod.httpx, "AsyncClient", _FallbackAsyncClient)
+    monkeypatch.setattr(nlp_mod, "_diagnose_from_digest", lambda q, d: ("Live diagnosis", [], []))
+
+    res = asyncio.run(nlp_mod._query_gemini(None, b"audio-bytes", "audio/webm", {"ram": 72}, None))
+    assert res.source == "gemini"
+    assert res.transcript == "fallback ok"
+    assert len(calls) == 2
+    assert "gemini-3.8-flash:generateContent" in calls[0][0]
+    assert "gemini-3-flash-preview:generateContent" in calls[1][0]
+    assert "thinkingConfig" not in calls[1][1]["generationConfig"]
+    assert calls[1][1]["generationConfig"]["temperature"] == 0.15
+
+    async def _raise_with_key(*args, **kwargs):
+        raise RuntimeError("Server error '503' for url 'https://generativelanguage.googleapis.com/v1?key=SECRET_ABC'")
+
+    monkeypatch.setattr(nlp_mod, "_query_gemini", _raise_with_key)
+    monkeypatch.setattr(nlp_mod, "_build_compact_digest", lambda: {"ram": 50})
+    err_res = asyncio.run(nlp_mod.handle_voice_query(b"audio-bytes", "audio/webm"))
+    assert err_res.source == "fallback"
+    assert "SECRET_ABC" not in err_res.answer
+    assert "key=[REDACTED]" in err_res.answer
 

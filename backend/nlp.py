@@ -714,6 +714,22 @@ def _diagnose_from_digest(query: str, digest: dict[str, Any]) -> tuple[str, list
     return answer, findings, recs
 
 
+def _sanitize_error_text(text: str) -> str:
+    return re.sub(r"([?&]key=)[^&\s'\"()]+", r"\1[REDACTED]", text)
+
+
+def _build_gen_config(model: str, response_schema: dict[str, Any]) -> dict[str, Any]:
+    cfg: dict[str, Any] = {
+        "responseMimeType": "application/json",
+        "responseSchema": response_schema,
+    }
+    if any(ver in model for ver in ("3.6", "3.7", "3.8")):
+        cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
+    else:
+        cfg["temperature"] = 0.15
+    return cfg
+
+
 async def _query_gemini(
     query: Optional[str],
     audio_bytes: Optional[bytes],
@@ -767,69 +783,72 @@ async def _query_gemini(
         parts.append({"text": f"USER_MESSAGE: {query or ''}"})
 
     model = get_gemini_model()
-    gen_config: dict[str, Any] = {
-        "responseMimeType": "application/json",
-        "responseSchema": {
-            "type": "OBJECT",
-            "properties": {
-                "transcript": {"type": "STRING"},
-                "answer": {"type": "STRING"},
-                "intent": {"type": "STRING"},
-                "auto_execute": {"type": "BOOLEAN"},
-                "actions": {
-                    "type": "ARRAY",
-                    "items": {
-                        "type": "OBJECT",
-                        "properties": {
-                            "action_id": {"type": "STRING"},
-                            "label": {"type": "STRING"},
-                            "description": {"type": "STRING"},
-                            "safety": {"type": "STRING"},
-                            "estimated_impact": {"type": "STRING"},
-                            "params_json": {"type": "STRING"},
-                        },
-                        "required": ["action_id", "label", "description", "safety", "estimated_impact"],
+    response_schema: dict[str, Any] = {
+        "type": "OBJECT",
+        "properties": {
+            "transcript": {"type": "STRING"},
+            "answer": {"type": "STRING"},
+            "intent": {"type": "STRING"},
+            "auto_execute": {"type": "BOOLEAN"},
+            "actions": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "action_id": {"type": "STRING"},
+                        "label": {"type": "STRING"},
+                        "description": {"type": "STRING"},
+                        "safety": {"type": "STRING"},
+                        "estimated_impact": {"type": "STRING"},
+                        "params_json": {"type": "STRING"},
                     },
+                    "required": ["action_id", "label", "description", "safety", "estimated_impact"],
                 },
             },
-            "required": ["transcript", "answer", "intent", "auto_execute", "actions"],
         },
-    }
-    if "3.8" in model:
-        gen_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
-    else:
-        gen_config["temperature"] = 0.15
-
-    payload = {
-        "systemInstruction": {"parts": [{"text": system_prompt}]},
-        "contents": [{"role": "user", "parts": parts}],
-        "generationConfig": gen_config,
+        "required": ["transcript", "answer", "intent", "auto_execute", "actions"],
     }
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    candidates = [model]
+    for fallback_model in ("gemini-3-flash-preview", "gemini-flash-latest"):
+        if fallback_model not in candidates:
+            candidates.append(fallback_model)
+
     api_key = get_gemini_api_key()
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        resp = await client.post(
-            url,
-            params={"key": api_key},
-            json=payload,
-        )
-        if resp.status_code in (404, 504) and model != "gemini-3-flash-preview":
-            fallback_payload = {
-                **payload,
-                "generationConfig": {
-                    k: v for k, v in gen_config.items() if k != "thinkingConfig"
-                }
-                | {"temperature": 0.15},
-            }
-            fallback_url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent"
-            resp = await client.post(
-                fallback_url,
-                params={"key": api_key},
-                json=fallback_payload,
-            )
-        resp.raise_for_status()
-        body = resp.json()
+    headers = {"x-goog-api-key": api_key}
+    body: dict[str, Any] | None = None
+    last_exc: Exception | None = None
+
+    for idx, candidate in enumerate(candidates):
+        timeout_sec = 12.0 if idx == 0 and len(candidates) > 1 else 25.0
+        payload = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": _build_gen_config(candidate, response_schema),
+        }
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{candidate}:generateContent"
+        try:
+            async with httpx.AsyncClient(timeout=timeout_sec) as client:
+                resp = await client.post(url, headers=headers, json=payload)
+            if resp.status_code in (404, 429, 500, 502, 503, 504) and idx < len(candidates) - 1:
+                try:
+                    resp.raise_for_status()
+                except Exception as status_exc:
+                    last_exc = status_exc
+                continue
+            resp.raise_for_status()
+            body = resp.json()
+            break
+        except httpx.HTTPError as exc:
+            last_exc = exc
+            if idx < len(candidates) - 1:
+                continue
+            raise
+
+    if body is None:
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("Gemini request returned no response body")
 
     raw_text = body["candidates"][0]["content"]["parts"][0]["text"]
     parsed = _parse_gemini_json(raw_text)
@@ -940,10 +959,11 @@ async def handle_voice_query(audio_bytes: bytes, mime_type: str, history: Option
         return res
     except Exception as exc:
         ans, findings, recs = _diagnose_from_digest("", digest)
+        safe_err = _sanitize_error_text(str(exc))
         return NlpResponse(
             source="fallback",
             transcript="",
-            answer=f"Voice transcription hit an error ({exc}), but here is a live read-only check of your PC: {ans}",
+            answer=f"Voice transcription hit an error ({safe_err}), but here is a live read-only check of your PC: {ans}",
             intent="voice_error",
             findings=findings,
             action_plan=_build_action_plan("Recommended Fixes", "Live PC diagnosis.", recs, allow_auto=False),
