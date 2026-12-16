@@ -61,12 +61,13 @@ def generate_system_report() -> SystemReport:
         gpu_score = 85
         gpu_detail = "No dedicated NVIDIA GPU telemetry reported."
 
-    # 4. Storage Hygiene pillar
+    # 4. Storage Hygiene pillar (only penalize disposable Tier 1+2 caches, not Tier 3 Downloads installers)
     max_disk_pct = max((d.used_percent for d in snap.disks), default=50.0)
-    bloat_penalty = min(30.0, caches.total_reclaimable_mb / 500.0)
+    safe_cache_mb = caches.tier1_mb + caches.tier2_mb
+    bloat_penalty = min(25.0, safe_cache_mb / 500.0)
     space_penalty = max(0.0, max_disk_pct - 75.0) * 1.8
     storage_score = int(max(20, min(100, 100 - bloat_penalty - space_penalty)))
-    storage_detail = f"{caches.tier1_mb + caches.tier2_mb:.0f} MB safe cleanable caches detected; peak volume {max_disk_pct:.0f}% full."
+    storage_detail = f"{safe_cache_mb:.0f} MB safe cleanable caches detected; peak volume {max_disk_pct:.0f}% full."
 
     # 5. OS Settings & Startup pillar
     subopt = sum(1 for s in settings_audit.settings if s.status == "suboptimal")

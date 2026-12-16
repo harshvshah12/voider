@@ -48,7 +48,28 @@ export const StartupAppsView: React.FC<StartupAppsViewProps> = ({
     setBusyId(name);
     try {
       const res = await api.toggleStartup(name, location, enable);
-      onActionResult(res);
+      if (res.requires_elevation && window.voiderDesktop?.runElevatedAction) {
+        const elev = await window.voiderDesktop.runElevatedAction("toggle_startup_item", {
+          name,
+          location,
+          enable,
+        });
+        onActionResult({
+          ok: elev.ok,
+          status: elev.ok ? "applied" : "failed",
+          action_id: "toggle_startup_item",
+          message: elev.ok
+            ? `${enable ? "Enabled" : "Disabled"} '${name}' (${location}) via UAC.`
+            : "Administrator elevation was cancelled or failed.",
+          reclaimed_ram_mb: 0,
+          reclaimed_disk_mb: 0,
+          requires_elevation: false,
+          rollback_id: null,
+          details: {},
+        });
+      } else {
+        onActionResult(res);
+      }
       onRefresh();
     } finally {
       setBusyId(null);
@@ -104,7 +125,7 @@ export const StartupAppsView: React.FC<StartupAppsViewProps> = ({
               className="flex items-center justify-between gap-4 rounded-xl border border-[#272727] bg-[#181818] p-3.5"
             >
               <div className="min-w-0">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="title-3 text-[#F4F4F5]">{item.name}</span>
                   <span className="rounded border border-[#313131] bg-[#272727] px-2 py-0.5 font-mono caption-2 text-[#A1A1AA]">
                     {item.location}
@@ -118,8 +139,13 @@ export const StartupAppsView: React.FC<StartupAppsViewProps> = ({
                           : "bg-[#272727] text-[#A1A1AA]"
                     }`}
                   >
-                    {item.impact_estimate} impact
+                    {item.impact_estimate} impact{item.boot_delay_ms_est ? ` · ~${(item.boot_delay_ms_est / 1000).toFixed(1)}s` : ""}
                   </span>
+                  {item.requires_admin && (
+                    <span className="rounded border border-[#EAB308]/40 bg-[#EAB308]/10 px-2 py-0.5 caption-2 text-[#EAB308]">
+                      Admin
+                    </span>
+                  )}
                 </div>
                 <p className="mt-1 truncate font-mono caption-2 text-[#71717A]">{item.command}</p>
               </div>

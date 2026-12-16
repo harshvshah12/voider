@@ -78,6 +78,12 @@ class ProcessGroup(BaseModel):
     is_protected: bool = False
     is_whitelisted: bool = False
     category: str = "user"
+    ppid: Optional[int] = None
+    exe_path: str = ""
+    is_foreground: bool = False
+    disk_read_kbps: float = 0.0
+    disk_write_kbps: float = 0.0
+    role: Literal["active", "background", "system_critical"] = "background"
 
 
 class TelemetrySnapshot(BaseModel):
@@ -157,6 +163,9 @@ class StartupItem(BaseModel):
     location: str
     enabled: bool
     impact_estimate: Literal["high", "medium", "low"]
+    boot_delay_ms_est: int = 250
+    can_toggle: bool = True
+    requires_admin: bool = False
 
 
 class SettingsAuditResponse(BaseModel):
@@ -227,7 +236,9 @@ class ActionPlanItem(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
     scope: str = ""
     reversible: bool = True
+    reversibility: Literal["reversible", "rebuildable", "irreversible", "read_only"] = "reversible"
     requires_restart: bool = False
+    requires_signout: bool = False
     risk_level: Literal["read_only", "low", "medium", "high"] = "low"
 
 
@@ -270,18 +281,19 @@ class DefenderStatusResponse(BaseModel):
 class ExecuteActionRequest(BaseModel):
     action_id: str
     params: dict[str, Any] = Field(default_factory=dict)
-    confirmed: bool = True
+    confirmed: bool = False
 
 
 class ExecutePlanRequest(BaseModel):
     items: list[ActionPlanItem]
-    confirmed: bool = True
+    confirmed: bool = False
 
 
 class ExecutionResult(BaseModel):
     ok: bool
     action_id: str
     message: str
+    status: Literal["applied", "partial", "failed"] = "applied"
     reclaimed_ram_mb: float = 0.0
     reclaimed_disk_mb: float = 0.0
     requires_elevation: bool = False
@@ -368,6 +380,8 @@ class LargeFilesResponse(BaseModel):
     min_size_mb: float
     scanned_files: int
     total_mb: float
+    total_matching_count: int = 0
+    total_matching_mb: float = 0.0
     items: list[LargeFileItem]
 
 
@@ -376,6 +390,7 @@ class DuplicateFileItem(BaseModel):
     name: str
     directory: str
     modified_at: str
+    suggested_keep: bool = False
 
 
 class DuplicateGroup(BaseModel):
@@ -396,7 +411,7 @@ class DuplicatesResponse(BaseModel):
 class DeleteFilesRequest(BaseModel):
     paths: list[str]
     use_recycle_bin: bool = True
-    confirmed: bool = True
+    confirmed: bool = False
 
 
 class PrivacyTarget(BaseModel):
@@ -427,6 +442,7 @@ class OptimizationToggle(BaseModel):
     recommended_enabled: bool
     requires_admin: bool = False
     requires_restart: bool = False
+    requires_signout: bool = False
     affects_all_users: bool = False
     reversible: bool = True
     risk_level: Literal["low", "medium"] = "low"
@@ -434,14 +450,14 @@ class OptimizationToggle(BaseModel):
 
 class ApplyOptimizationsRequest(BaseModel):
     changes: dict[str, bool]
-    confirmed: bool = True
+    confirmed: bool = False
 
 
 class StartupToggleRequest(BaseModel):
     name: str
     location: str
     enable: bool
-    confirmed: bool = True
+    confirmed: bool = False
 
 
 class InstalledAppItem(BaseModel):
@@ -457,7 +473,7 @@ class InstalledAppItem(BaseModel):
 
 class UninstallAppRequest(BaseModel):
     app_id: str
-    confirmed: bool = True
+    confirmed: bool = False
 
 
 class OperationHistoryItem(BaseModel):
@@ -470,3 +486,104 @@ class OperationHistoryItem(BaseModel):
     can_undo: bool = False
     undone: bool = False
     rollback_id: Optional[int] = None
+
+
+# --- Hardware Health, Performance Intelligence, Benchmarks & Developer Storage ---
+
+
+class ThermalSensorReading(BaseModel):
+    label: str
+    value_c: Optional[float] = None
+    source: Literal["sensor", "unavailable"] = "unavailable"
+    note: str = ""
+
+
+class BatteryHealth(BaseModel):
+    present: bool = False
+    charge_percent: Optional[int] = None
+    plugged_in: Optional[bool] = None
+    status: str = "Desktop / Not detected"
+    wear_percent: Optional[float] = None
+    design_capacity_mwh: Optional[int] = None
+    full_charge_capacity_mwh: Optional[int] = None
+
+
+class StorageHealthItem(BaseModel):
+    friendly_name: str
+    media_type: str
+    health_status: str
+    temperature_c: Optional[float] = None
+    wear_percent: Optional[float] = None
+    read_errors_uncorrected: Optional[int] = None
+
+
+class HardwareHealthSnapshot(BaseModel):
+    collected_at: str
+    cpu_thermal: ThermalSensorReading
+    battery: BatteryHealth
+    storage_drives: list[StorageHealthItem] = Field(default_factory=list)
+    gpu_vendor_summary: str = ""
+    notes: list[str] = Field(default_factory=list)
+
+
+class PerformanceInsight(BaseModel):
+    id: str
+    category: Literal["memory", "cpu", "disk", "gpu", "thermals", "events"]
+    severity: Literal["ok", "warning", "critical"]
+    title: str
+    observation: str
+    root_cause: str
+    confidence: Literal["high", "medium", "low"]
+    recommended_action_id: Optional[str] = None
+    recommended_label: Optional[str] = None
+    recommended_params: dict[str, Any] = Field(default_factory=dict)
+
+
+class PerformanceIntelligenceResponse(BaseModel):
+    analyzed_minutes: int
+    sample_count: int
+    workload_classification: str
+    summary: str
+    insights: list[PerformanceInsight] = Field(default_factory=list)
+
+
+class BenchmarkRun(BaseModel):
+    id: str
+    created_at: str
+    label: str
+    power_plan: str
+    cpu_ops_per_sec: float
+    memory_bandwidth_mbps: float
+    memory_latency_ns: float
+    disk_write_mbps: float
+    disk_read_mbps: float
+    ui_responsiveness_ms: float
+    composite_score: int
+    conditions: dict[str, Any] = Field(default_factory=dict)
+
+
+class BenchmarkRequest(BaseModel):
+    label: str = "Snapshot"
+    confirmed: bool = True
+
+
+class DevStorageItem(BaseModel):
+    id: str
+    kind: str
+    name: str
+    path: str
+    size_mb: float
+    age_days: int
+    safe_to_clean: bool
+    note: str
+
+
+class DevStorageResponse(BaseModel):
+    scanned_roots: list[str]
+    total_mb: float
+    items: list[DevStorageItem]
+
+
+class ApiKeyRequest(BaseModel):
+    api_key: str
+    confirmed: bool = True

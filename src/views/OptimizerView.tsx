@@ -70,10 +70,11 @@ export const OptimizerView: React.FC<OptimizerViewProps> = ({
     setBusy("standby");
     try {
       const res = await api.executeAction("flush_standby_list");
-      if (res.requires_elevation && window.voiderDesktop?.runElevatedStandbyFlush) {
-        const elev = await window.voiderDesktop.runElevatedStandbyFlush();
+      if (res.requires_elevation && window.voiderDesktop?.runElevatedAction) {
+        const elev = await window.voiderDesktop.runElevatedAction("flush_standby_list", {});
         onActionResult({
           ok: elev.ok,
+          status: elev.ok ? "applied" : "failed",
           action_id: "flush_standby_list",
           message: elev.ok
             ? "Elevated Standby List flush completed cleanly."

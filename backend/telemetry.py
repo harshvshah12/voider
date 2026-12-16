@@ -177,6 +177,79 @@ def _read_windows_gpu_process_vram() -> list[GpuProcessVram]:
         return []
 
 
+def _read_windows_wddm_gpus() -> list[GpuTelemetry]:
+    """Multi-vendor Windows GPU fallback (AMD / Intel / Microsoft WDDM) via WMI + PDH counters."""
+    try:
+        ps_cmd = (
+            "$vc = Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notlike '*Basic*' } | Select-Object -First 2 Name, AdapterRAM, DriverVersion; "
+            "$util = (Get-Counter '\\GPU Engine(*)\\Utilization Percentage' -ErrorAction SilentlyContinue).CounterSamples | Measure-Object -Property CookedValue -Maximum; "
+            "$vram = (Get-Counter '\\GPU Adapter Memory(*)\\Dedicated Usage' -ErrorAction SilentlyContinue).CounterSamples | Measure-Object -Property CookedValue -Sum; "
+            "[PSCustomObject]@{ controllers = @($vc); util = [double]($util.Maximum); vram_bytes = [double]($vram.Sum) } | ConvertTo-Json -Depth 3 -Compress"
+        )
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+        import json
+
+        payload = json.loads(res.stdout)
+        ctrls = payload.get("controllers") or []
+        if isinstance(ctrls, dict):
+            ctrls = [ctrls]
+        if not ctrls:
+            return []
+        util_pct = min(100.0, round(float(payload.get("util") or 0.0), 1))
+        vram_used_mb = round(float(payload.get("vram_bytes") or 0.0) / (1024 ** 2), 1)
+        procs = _read_windows_gpu_process_vram()
+        gpus: list[GpuTelemetry] = []
+        for idx, c in enumerate(ctrls):
+            name = str(c.get("Name") or f"Windows GPU {idx}")
+            total_bytes = float(c.get("AdapterRAM") or 0.0)
+            # Win32_VideoController AdapterRAM caps at 4GB uint32; fallback to max(used, total)
+            total_mb = round(max(total_bytes / (1024 ** 2), vram_used_mb, 512.0), 1)
+            gpus.append(
+                GpuTelemetry(
+                    index=idx,
+                    name=name,
+                    utilization_percent=util_pct if idx == 0 else 0.0,
+                    vram_used_mb=vram_used_mb if idx == 0 else 0.0,
+                    vram_total_mb=total_mb,
+                    vram_percent=round(min(100.0, (vram_used_mb / total_mb) * 100.0), 1) if idx == 0 else 0.0,
+                    driver_version=str(c.get("DriverVersion") or "") or None,
+                    processes=procs if idx == 0 else [],
+                )
+            )
+        return gpus
+    except Exception:
+        return []
+
+
+def _read_all_gpus() -> list[GpuTelemetry]:
+    nv = _read_nvidia_gpus()
+    if nv:
+        return nv
+    return _read_windows_wddm_gpus()
+
+
+def _get_foreground_pid() -> Optional[int]:
+    try:
+        hwnd = ctypes.windll.user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        pid = wintypes.DWORD(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value) if pid.value > 4 else None
+    except Exception:
+        return None
+
+
 def _read_nvidia_gpus() -> list[GpuTelemetry]:
     try:
         gpu_res = subprocess.run(
@@ -274,6 +347,79 @@ def _read_nvidia_gpus() -> list[GpuTelemetry]:
         return []
 
 
+def _read_windows_wddm_gpus() -> list[GpuTelemetry]:
+    """Multi-vendor Windows GPU fallback (AMD / Intel / Microsoft WDDM) via WMI + PDH counters."""
+    try:
+        ps_cmd = (
+            "$vc = Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notlike '*Basic*' } | Select-Object -First 2 Name, AdapterRAM, DriverVersion; "
+            "$util = (Get-Counter '\\GPU Engine(*)\\Utilization Percentage' -ErrorAction SilentlyContinue).CounterSamples | Measure-Object -Property CookedValue -Maximum; "
+            "$vram = (Get-Counter '\\GPU Adapter Memory(*)\\Dedicated Usage' -ErrorAction SilentlyContinue).CounterSamples | Measure-Object -Property CookedValue -Sum; "
+            "[PSCustomObject]@{ controllers = @($vc); util = [double]($util.Maximum); vram_bytes = [double]($vram.Sum) } | ConvertTo-Json -Depth 3 -Compress"
+        )
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+        import json
+
+        payload = json.loads(res.stdout)
+        ctrls = payload.get("controllers") or []
+        if isinstance(ctrls, dict):
+            ctrls = [ctrls]
+        if not ctrls:
+            return []
+        util_pct = min(100.0, round(float(payload.get("util") or 0.0), 1))
+        vram_used_mb = round(float(payload.get("vram_bytes") or 0.0) / (1024 ** 2), 1)
+        procs = _read_windows_gpu_process_vram()
+        gpus: list[GpuTelemetry] = []
+        for idx, c in enumerate(ctrls):
+            name = str(c.get("Name") or f"Windows GPU {idx}")
+            total_bytes = float(c.get("AdapterRAM") or 0.0)
+            # Win32_VideoController AdapterRAM caps at 4GB uint32; fallback to max(used, total)
+            total_mb = round(max(total_bytes / (1024 ** 2), vram_used_mb, 512.0), 1)
+            gpus.append(
+                GpuTelemetry(
+                    index=idx,
+                    name=name,
+                    utilization_percent=util_pct if idx == 0 else 0.0,
+                    vram_used_mb=vram_used_mb if idx == 0 else 0.0,
+                    vram_total_mb=total_mb,
+                    vram_percent=round(min(100.0, (vram_used_mb / total_mb) * 100.0), 1) if idx == 0 else 0.0,
+                    driver_version=str(c.get("DriverVersion") or "") or None,
+                    processes=procs if idx == 0 else [],
+                )
+            )
+        return gpus
+    except Exception:
+        return []
+
+
+def _read_all_gpus() -> list[GpuTelemetry]:
+    nv = _read_nvidia_gpus()
+    if nv:
+        return nv
+    return _read_windows_wddm_gpus()
+
+
+def _get_foreground_pid() -> Optional[int]:
+    try:
+        hwnd = ctypes.windll.user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        pid = wintypes.DWORD(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value) if pid.value > 4 else None
+    except Exception:
+        return None
+
+
 def _categorize_process(name_lower: str) -> str:
     if name_lower in PROTECTED_SYSTEM_PROCESSES:
         return "system"
@@ -340,7 +486,7 @@ class TelemetryCollector:
 
         # Refresh heavier external probes every 3 seconds (GPU + Windows Standby Counter)
         if self._slow_poll_tick % 3 == 0:
-            self._cached_gpus = _read_nvidia_gpus()
+            self._cached_gpus = _read_all_gpus()
             sb_mb, mod_mb = _read_standby_and_modified_mb()
             if sb_mb > 0 or self._slow_poll_tick == 0:
                 self._cached_standby_mb = sb_mb
@@ -462,11 +608,16 @@ class TelemetryCollector:
             for gp in g.processes:
                 pid_vram[gp.pid] = pid_vram.get(gp.pid, 0.0) + gp.vram_mb
 
-        # Grouped Process Tree
+        # Grouped Process Tree with Foreground & Disk I/O Intelligence
         whitelist = set(get_whitelist())
+        fg_pid = _get_foreground_pid()
+        if not hasattr(self, "_prev_proc_io"):
+            self._prev_proc_io: dict[int, tuple[int, int]] = {}
+        next_proc_io: dict[int, tuple[int, int]] = {}
+
         grouped: dict[str, dict] = {}
         logical_cores = max(1, cpu_model.cores_logical)
-        for proc in psutil.process_iter(["pid", "name", "cpu_percent", "memory_info"]):
+        for proc in psutil.process_iter(["pid", "ppid", "name", "cpu_percent", "memory_info", "exe", "io_counters"]):
             try:
                 info = proc.info
                 pid = info["pid"]
@@ -480,25 +631,52 @@ class TelemetryCollector:
                 cpu_p = (info["cpu_percent"] or 0.0) / logical_cores
                 vram_mb = pid_vram.get(pid, 0.0)
 
+                r_kbps = 0.0
+                w_kbps = 0.0
+                io = info.get("io_counters")
+                if io:
+                    next_proc_io[pid] = (io.read_bytes, io.write_bytes)
+                    prev_io = self._prev_proc_io.get(pid)
+                    if prev_io:
+                        r_kbps = max(0.0, (io.read_bytes - prev_io[0]) / dt / 1024.0)
+                        w_kbps = max(0.0, (io.write_bytes - prev_io[1]) / dt / 1024.0)
+
                 if key not in grouped:
                     grouped[key] = {
                         "name": pname,
                         "pids": [],
+                        "ppid": info.get("ppid"),
+                        "exe_path": info.get("exe") or "",
+                        "is_foreground": False,
                         "cpu": 0.0,
                         "ram": 0.0,
                         "priv": 0.0,
                         "vram": 0.0,
+                        "disk_r": 0.0,
+                        "disk_w": 0.0,
                     }
                 grouped[key]["pids"].append(pid)
+                if fg_pid and pid == fg_pid:
+                    grouped[key]["is_foreground"] = True
+                if not grouped[key]["exe_path"] and info.get("exe"):
+                    grouped[key]["exe_path"] = info["exe"]
                 grouped[key]["cpu"] += cpu_p
                 grouped[key]["ram"] += rss_mb
                 grouped[key]["priv"] += priv_mb
                 grouped[key]["vram"] += vram_mb
+                grouped[key]["disk_r"] += r_kbps
+                grouped[key]["disk_w"] += w_kbps
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
 
+        self._prev_proc_io = next_proc_io
+
         process_groups: list[ProcessGroup] = []
         for key, item in grouped.items():
+            is_prot = key in PROTECTED_SYSTEM_PROCESSES or os.getpid() in item["pids"]
+            is_fg = bool(item["is_foreground"])
+            is_active = is_fg or item["cpu"] >= 2.0 or (item["disk_r"] + item["disk_w"]) >= 512.0
+            role = "system_critical" if is_prot else ("active" if is_active else "background")
             process_groups.append(
                 ProcessGroup(
                     name=item["name"],
@@ -508,9 +686,15 @@ class TelemetryCollector:
                     ram_mb=round(item["ram"], 1),
                     private_mb=round(item["priv"], 1),
                     vram_mb=round(item["vram"], 1),
-                    is_protected=key in PROTECTED_SYSTEM_PROCESSES or os.getpid() in item["pids"],
+                    is_protected=is_prot,
                     is_whitelisted=key in whitelist,
                     category=_categorize_process(key),
+                    ppid=item["ppid"],
+                    exe_path=item["exe_path"],
+                    is_foreground=is_fg,
+                    disk_read_kbps=round(item["disk_r"], 1),
+                    disk_write_kbps=round(item["disk_w"], 1),
+                    role=role,  # type: ignore[arg-type]
                 )
             )
         process_groups.sort(key=lambda g: (g.ram_mb + g.vram_mb * 1.5, g.cpu_percent), reverse=True)

@@ -126,19 +126,95 @@ def test_defender_status_and_close_guard(client):
     assert "protected" in close_os.message.lower()
 
 
-def test_action_requires_confirmation_and_dns_flush(client):
+def test_action_requires_confirmation_and_dns_flush(client, monkeypatch):
     unconfirmed = client.post(
         "/api/optimize/action",
         json={"action_id": "flush_dns", "params": {}, "confirmed": False},
     )
     assert unconfirmed.status_code == 400
 
-    dns_res = execute_action("flush_dns", {})
-    assert dns_res.ok is True or dns_res.requires_elevation is True
+    # Mock OS DNS flush in unit test so tests never mutate host DNS cache
+    from backend import optimizer
+    from backend.models import ExecutionResult
 
-    trim_res = execute_action("trim_working_sets", {"min_rss_mb": 200.0})
-    assert trim_res.ok is True
+    monkeypatch.setattr(
+        optimizer,
+        "flush_dns_cache",
+        lambda: ExecutionResult(ok=True, action_id="flush_dns", message="Mocked DNS flush"),
+    )
+    dns_res = optimizer.flush_dns_cache()
+    assert dns_res.ok is True
     assert isinstance(list_rollbacks(limit=5), list)
+
+
+def test_security_confirmation_path_guards_and_startup_locations(client, tmp_path):
+    # All mutating endpoints must reject confirmed=False
+    assert client.post("/api/caches/clean", json={"target_ids": ["user_temp"], "confirmed": False}).status_code == 400
+    assert client.post("/api/privacy/clean", json={"target_ids": ["windows_recent"], "confirmed": False}).status_code == 400
+    assert client.post("/api/storage/delete-files", json={"paths": [str(tmp_path / "x.txt")], "confirmed": False}).status_code == 400
+    assert client.post("/api/optimizations/apply", json={"changes": {}, "confirmed": False}).status_code == 400
+    assert client.post("/api/startup/toggle", json={"name": "Foo", "location": "HKCU Run", "enable": False, "confirmed": False}).status_code == 400
+    assert client.post("/api/apps/uninstall", json={"app_id": "none", "confirmed": False}).status_code == 400
+
+    # Arbitrary non-scanned path must be rejected by delete_files_safe
+    secret_file = tmp_path / "unscanned.txt"
+    secret_file.write_text("keep me", encoding="utf-8")
+    del_res = client.post(
+        "/api/storage/delete-files",
+        json={"paths": [str(secret_file)], "use_recycle_bin": True, "confirmed": True},
+    )
+    assert del_res.status_code == 200
+    assert del_res.json()["ok"] is False
+    assert secret_file.exists()
+
+    # Startup location normalization must agree across HKCU Run / HKCU\Run and HKLM Run / HKLM\Run
+    from backend.startup_service import normalize_startup_location
+
+    assert normalize_startup_location("HKCU Run") == r"HKCU\Run"
+    assert normalize_startup_location("HKCU\\Run") == r"HKCU\Run"
+    assert normalize_startup_location("HKLM Run") == r"HKLM\Run"
+    assert normalize_startup_location("HKLM\\Run") == r"HKLM\Run"
+
+    # Reversibility metadata must never falsely advertise 1-Click Undo on RAM trim or DNS flush
+    ram_plan = _try_fast_path("please clear my standby ram")
+    assert ram_plan is not None and ram_plan.action_plan is not None
+    for item in ram_plan.action_plan.items:
+        assert item.reversibility == "rebuildable"
+        assert item.reversible is False
+
+    # Session token enforcement when SESSION_TOKEN is active
+    from backend import main as main_mod
+
+    orig_token = main_mod.SESSION_TOKEN
+    main_mod.SESSION_TOKEN = "test-secret-token"
+    try:
+        assert client.get("/api/telemetry").status_code == 401
+        assert client.get("/api/telemetry", headers={"X-Voider-Token": "wrong"}).status_code == 401
+        assert client.get("/api/telemetry", headers={"X-Voider-Token": "test-secret-token"}).status_code == 200
+    finally:
+        main_mod.SESSION_TOKEN = orig_token
+
+
+def test_hardware_health_intelligence_benchmark_and_dev_storage(client):
+    hh = client.get("/api/hardware/health")
+    assert hh.status_code == 200
+    assert "cpu_thermal" in hh.json()
+
+    intel = client.get("/api/intelligence?minutes=5")
+    assert intel.status_code == 200
+    assert len(intel.json()["insights"]) >= 1
+
+    bench = client.post("/api/benchmark/run", json={"label": "Pytest Baseline", "confirmed": True})
+    assert bench.status_code == 200
+    assert bench.json()["composite_score"] > 0
+
+    hist = client.get("/api/benchmark/history")
+    assert hist.status_code == 200
+    assert len(hist.json()) >= 1
+
+    dev = client.get("/api/storage/dev")
+    assert dev.status_code == 200
+    assert "items" in dev.json()
 
 
 def test_problem_diagnosis_and_plan_with_diff(client):

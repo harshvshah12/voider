@@ -1,12 +1,15 @@
 import type {
   ActionPlanItem,
+  BenchmarkRun,
   CacheScanResponse,
   ChatTurn,
   DefenderStatusResponse,
+  DevStorageResponse,
   DiskScanStatus,
   DuplicatesResponse,
   ExecutionResult,
   FlightRecorderPoint,
+  HardwareHealthSnapshot,
   InstalledAppItem,
   LargeFilesResponse,
   LogsAuditResponse,
@@ -14,6 +17,7 @@ import type {
   NlpResponse,
   OperationHistoryItem,
   OptimizationToggle,
+  PerformanceIntelligenceResponse,
   PlanExecutionResponse,
   PrivacyScanResponse,
   RollbackEntry,
@@ -27,11 +31,30 @@ const API_BASE =
     ? "http://127.0.0.1:18420/api"
     : "/api";
 
+let cachedToken: string | null = null;
+
+async function getAuthHeaders(): Promise<Record<string, string>> {
+  if (cachedToken === null) {
+    if (typeof window !== "undefined" && window.voiderDesktop?.getSessionToken) {
+      try {
+        cachedToken = await window.voiderDesktop.getSessionToken();
+      } catch {
+        cachedToken = "";
+      }
+    } else {
+      cachedToken = "";
+    }
+  }
+  return cachedToken ? { "X-Voider-Token": cachedToken } : {};
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const authHeaders = await getAuthHeaders();
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: {
       ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+      ...authHeaders,
       ...(init?.headers || {}),
     },
   });
@@ -43,9 +66,23 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  health: () => request<{ status: string; gemini_configured: boolean; gemini_model: string }>("/health"),
+  health: () =>
+    request<{ status: string; gemini_configured: boolean; gemini_model: string; auth_required?: boolean }>("/health"),
+  setApiKey: (api_key: string) =>
+    request<{ ok: boolean; gemini_configured: boolean }>("/settings/api-key", {
+      method: "POST",
+      body: JSON.stringify({ api_key, confirmed: true }),
+    }),
   telemetry: () => request<TelemetrySnapshot>("/telemetry"),
   flightRecorder: (minutes = 15) => request<FlightRecorderPoint[]>(`/flight-recorder?minutes=${minutes}`),
+  hardwareHealth: () => request<HardwareHealthSnapshot>("/hardware/health"),
+  intelligence: (minutes = 15) => request<PerformanceIntelligenceResponse>(`/intelligence?minutes=${minutes}`),
+  runBenchmark: (label = "Snapshot") =>
+    request<BenchmarkRun>("/benchmark/run", {
+      method: "POST",
+      body: JSON.stringify({ label, confirmed: true }),
+    }),
+  benchmarkHistory: (limit = 20) => request<BenchmarkRun[]>(`/benchmark/history?limit=${limit}`),
   logs: (hours = 48) => request<LogsAuditResponse>(`/logs?hours=${hours}`),
   settings: () => request<SettingsAuditResponse>("/settings"),
   generateReport: () => request<SystemReport>("/report/generate", { method: "POST" }),
@@ -55,7 +92,7 @@ export const api = {
   cleanCaches: (target_ids: string[]) =>
     request<ExecutionResult>("/caches/clean", {
       method: "POST",
-      body: JSON.stringify({ target_ids }),
+      body: JSON.stringify({ target_ids, confirmed: true }),
     }),
   profiles: () => request<ModeProfile[]>("/profiles"),
   executeAction: (action_id: string, params: Record<string, unknown> = {}) =>
@@ -109,7 +146,7 @@ export const api = {
     request<DiskScanStatus>(scanId ? `/disk/scan/cancel?scan_id=${encodeURIComponent(scanId)}` : "/disk/scan/cancel", {
       method: "POST",
     }),
-  // Large Files & Duplicates
+  // Large Files, Duplicates & Developer Storage
   largeFiles: (rootPath?: string, minSizeMb = 100) => {
     const qs = new URLSearchParams({ min_size_mb: String(minSizeMb) });
     if (rootPath) qs.set("root_path", rootPath);
@@ -120,6 +157,7 @@ export const api = {
     if (rootPath) qs.set("root_path", rootPath);
     return request<DuplicatesResponse>(`/storage/duplicates?${qs.toString()}`);
   },
+  devStorage: () => request<DevStorageResponse>("/storage/dev"),
   deleteFiles: (paths: string[], useRecycleBin = true) =>
     request<ExecutionResult>("/storage/delete-files", {
       method: "POST",
@@ -130,7 +168,7 @@ export const api = {
   cleanPrivacy: (targetIds: string[]) =>
     request<ExecutionResult>("/privacy/clean", {
       method: "POST",
-      body: JSON.stringify({ target_ids: targetIds }),
+      body: JSON.stringify({ target_ids: targetIds, confirmed: true }),
     }),
   // System Optimization Toggles
   optimizations: () => request<OptimizationToggle[]>("/optimizations"),

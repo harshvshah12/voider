@@ -221,6 +221,11 @@ export const SystemOptimizationView: React.FC<SystemOptimizationViewProps> = ({ 
                         Restart
                       </span>
                     )}
+                    {t.requires_signout && (
+                      <span className="rounded border border-[#313131] bg-[#272727] px-2 py-0.5 caption-2 text-[#A1A1AA]">
+                        Sign-out
+                      </span>
+                    )}
                   </div>
                   <p className="body-2 mt-0.5 text-[#A1A1AA]">{t.description}</p>
                   <p className="caption-2 mt-1 flex items-center gap-1.5 text-[#71717A]">

@@ -10,13 +10,22 @@ import {
   Square,
   X,
 } from "@phosphor-icons/react";
-import type { ActionPlan, ExecutionResult, VisibleDiffItem } from "../types/voider";
+import type { ActionPlan, ActionPlanItem, ExecutionResult, VisibleDiffItem } from "../types/voider";
 import { api } from "../lib/api";
 
 interface ActionPreviewCardProps {
   plan: ActionPlan;
   onDismiss: () => void;
   onExecuted: (results: ExecutionResult[], diffs?: VisibleDiffItem[]) => void;
+}
+
+function getReversibilityLabel(item: ActionPlanItem): string {
+  const rev = item.reversibility;
+  if (rev === "read_only" || item.risk_level === "read_only") return "Read-Only";
+  if (rev === "reversible") return "1-Click Undo";
+  if (rev === "rebuildable") return "Rebuildable";
+  if (rev === "irreversible") return "Irreversible";
+  return item.reversible === false ? "Irreversible" : "1-Click Undo";
 }
 
 export const ActionPreviewCard: React.FC<ActionPreviewCardProps> = ({
@@ -29,6 +38,7 @@ export const ActionPreviewCard: React.FC<ActionPreviewCardProps> = ({
   );
   const [busy, setBusy] = useState(false);
   const [results, setResults] = useState<ExecutionResult[] | null>(null);
+  const [executedItems, setExecutedItems] = useState<ActionPlanItem[]>([]);
   const [diffs, setDiffs] = useState<VisibleDiffItem[]>([]);
   const [error, setError] = useState<string | null>(null);
 
@@ -49,6 +59,7 @@ export const ActionPreviewCard: React.FC<ActionPreviewCardProps> = ({
     setError(null);
     try {
       const res = await api.executePlanWithDiff(chosen);
+      setExecutedItems(chosen);
       setResults(res.results);
       setDiffs(res.diffs);
       onExecuted(res.results, res.diffs);
@@ -59,24 +70,25 @@ export const ActionPreviewCard: React.FC<ActionPreviewCardProps> = ({
     }
   };
 
-  const handleElevation = async () => {
-    if (!window.voiderDesktop?.runElevatedStandbyFlush) return;
+  const handleElevation = async (actionId: string, params: Record<string, unknown> = {}) => {
+    if (!window.voiderDesktop?.runElevatedAction) return;
     setBusy(true);
     try {
-      const elev = await window.voiderDesktop.runElevatedStandbyFlush();
+      const elev = await window.voiderDesktop.runElevatedAction(actionId, params);
       const elevRes: ExecutionResult = {
         ok: elev.ok,
-        action_id: "flush_standby_list",
+        status: elev.ok ? "applied" : "failed",
+        action_id: actionId,
         message: elev.ok
-          ? "Elevated Standby Memory flush completed cleanly."
-          : "Elevation was cancelled or denied.",
+          ? `Elevated action '${actionId}' completed cleanly.`
+          : "Administrator elevation was cancelled or denied.",
         reclaimed_ram_mb: 0,
         reclaimed_disk_mb: 0,
         requires_elevation: false,
         rollback_id: null,
         details: {},
       };
-      setResults([elevRes]);
+      setResults((prev) => (prev ? prev.map((r) => (r.action_id === actionId ? elevRes : r)) : [elevRes]));
       onExecuted([elevRes], []);
     } finally {
       setBusy(false);
@@ -129,11 +141,7 @@ export const ActionPreviewCard: React.FC<ActionPreviewCardProps> = ({
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="title-3 text-[#F4F4F5]">{item.label}</span>
                     <span className="rounded border border-[#313131] bg-[#272727] px-2 py-0.5 caption-2 text-[#A1A1AA]">
-                      {item.risk_level === "read_only"
-                        ? "Read-Only"
-                        : item.reversible === false
-                          ? "Permanent Cleanup"
-                          : "1-Click Undo"}
+                      {getReversibilityLabel(item)}
                     </span>
                     {item.safety === "elevated" && (
                       <span className="rounded border border-[#EAB308]/40 bg-[#EAB308]/10 px-2 py-0.5 caption-2 text-[#EAB308]">
@@ -143,6 +151,11 @@ export const ActionPreviewCard: React.FC<ActionPreviewCardProps> = ({
                     {item.requires_restart && (
                       <span className="rounded border border-[#EAB308]/40 bg-[#EAB308]/10 px-2 py-0.5 caption-2 text-[#EAB308]">
                         Restart Required
+                      </span>
+                    )}
+                    {item.requires_signout && (
+                      <span className="rounded border border-[#EAB308]/40 bg-[#EAB308]/10 px-2 py-0.5 caption-2 text-[#EAB308]">
+                        Sign-Out Required
                       </span>
                     )}
                   </div>
@@ -196,32 +209,35 @@ export const ActionPreviewCard: React.FC<ActionPreviewCardProps> = ({
 
       {results && (
         <div className="mt-3 space-y-2">
-          {results.map((r, i) => (
-            <div
-              key={`${r.action_id}-${i}`}
-              className="flex items-center justify-between gap-3 rounded-lg border border-[#272727] bg-[#1F1F1F] p-3"
-            >
-              <div className="flex items-center gap-2">
-                {r.ok ? (
-                  <CheckCircle size={18} className="text-[#4ADE80] shrink-0" />
-                ) : (
-                  <ShieldWarning size={18} className="text-[#EAB308] shrink-0" />
+          {results.map((r, i) => {
+            const matchedItem = executedItems[i];
+            return (
+              <div
+                key={`${r.action_id}-${i}`}
+                className="flex items-center justify-between gap-3 rounded-lg border border-[#272727] bg-[#1F1F1F] p-3"
+              >
+                <div className="flex items-center gap-2">
+                  {r.ok ? (
+                    <CheckCircle size={18} className="text-[#4ADE80] shrink-0" />
+                  ) : (
+                    <ShieldWarning size={18} className="text-[#EAB308] shrink-0" />
+                  )}
+                  <span className="body-2 text-[#F4F4F5]">{r.message}</span>
+                </div>
+                {r.requires_elevation && window.voiderDesktop && (
+                  <button
+                    type="button"
+                    onClick={() => handleElevation(r.action_id, matchedItem?.params || {})}
+                    disabled={busy}
+                    className="button-xs flex items-center gap-2 rounded-lg border border-[#56A8C9]/50 bg-[#272727] text-[#F4F4F5] hover:bg-[#313131] active:scale-[0.98]"
+                  >
+                    <LockKey size={14} />
+                    <span>Elevate via UAC</span>
+                  </button>
                 )}
-                <span className="body-2 text-[#F4F4F5]">{r.message}</span>
               </div>
-              {r.requires_elevation && window.voiderDesktop && (
-                <button
-                  type="button"
-                  onClick={handleElevation}
-                  disabled={busy}
-                  className="button-xs flex items-center gap-2 rounded-lg border border-[#56A8C9]/50 bg-[#272727] text-[#F4F4F5] hover:bg-[#313131] active:scale-[0.98]"
-                >
-                  <LockKey size={14} />
-                  <span>Elevate via UAC</span>
-                </button>
-              )}
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 

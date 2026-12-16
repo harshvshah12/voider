@@ -7,7 +7,7 @@
     "dev": "concurrently -k -n API,VITE,ELEC -c cyan,green,white \"python -m uvicorn backend.main:app --host 127.0.0.1 --port 18420\" \"vite\" \"wait-on http://127.0.0.1:5173 http://127.0.0.1:18420/api/health && electron . --dev\"",
     "dev:ui": "concurrently -k -n API,VITE -c cyan,green \"python -m uvicorn backend.main:app --host 127.0.0.1 --port 18420\" \"vite\"",
     "build:ui": "vite build",
-    "build:backend": "python scripts/make_icon.py && pyinstaller --noconfirm --clean --onedir --noconsole --paths . --name voider-core --distpath build-backend --workpath build-pyinstaller-tmp --specpath build-pyinstaller-tmp --exclude-module torch --exclude-module torchvision --exclude-module transformers --exclude-module matplotlib --exclude-module scipy --exclude-module pandas --exclude-module sklearn --exclude-module ultralytics --hidden-import uvicorn.logging --hidden-import uvicorn.loops.auto --hidden-import uvicorn.protocols.http.auto --hidden-import uvicorn.lifespan.on --hidden-import win32timezone --hidden-import win32evtlog backend/server_entry.py",
+    "build:backend": "pyinstaller --noconfirm --clean --onedir --noconsole --paths . --name voider-core --distpath build-backend --workpath build-pyinstaller-tmp --specpath build-pyinstaller-tmp --exclude-module torch --exclude-module torchvision --exclude-module transformers --exclude-module matplotlib --exclude-module scipy --exclude-module pandas --exclude-module sklearn --exclude-module ultralytics --hidden-import uvicorn.logging --hidden-import uvicorn.loops.auto --hidden-import uvicorn.protocols.http.auto --hidden-import uvicorn.lifespan.on --hidden-import win32timezone --hidden-import win32evtlog backend/server_entry.py",
     "build:exe": "npm run typecheck && npm run build:ui && npm run build:backend && electron-builder --win --x64 --publish never",
     "build:installer": "electron-builder --win --x64 --publish never",
     "typecheck": "tsc --noEmit",
@@ -37,10 +37,6 @@
       {
         "from": "assets/icon.png",
         "to": "icon.png"
-      },
-      {
-        "from": ".env",
-        "to": ".env"
       }
     ],
     "win": {

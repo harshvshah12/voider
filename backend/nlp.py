@@ -8,7 +8,7 @@ import uuid
 import httpx
 
 from .auditor import audit_pc_settings, scan_windows_event_logs
-from .config import GEMINI_API_KEY, GEMINI_MODEL, MODE_PROFILES
+from .config import GEMINI_MODEL, MODE_PROFILES, get_gemini_api_key
 from .db import log_command
 from .models import ActionPlan, ActionPlanItem, ChatTurn, DiagnosisFinding, NlpResponse
 from .optimizer import get_defender_status, scan_cleanable_caches
@@ -35,86 +35,100 @@ ALLOWLISTED_ACTIONS = {
 
 ACTION_SAFETY_META: dict[str, dict[str, Any]] = {
     "trim_working_sets": {
-        "scope": "Idle non-system user processes (protected OS & whitelisted dev apps untouched)",
-        "reversible": True,
+        "scope": "Idle non-foreground user processes (foreground, active CPU, OS & whitelisted apps untouched)",
+        "reversible": False,
+        "reversibility": "rebuildable",
         "requires_restart": False,
         "risk_level": "low",
     },
     "flush_standby_list": {
         "scope": "Windows Standby & Modified Memory Page Lists (Win32 NtSetSystemInformation)",
-        "reversible": True,
+        "reversible": False,
+        "reversibility": "rebuildable",
         "requires_restart": False,
         "risk_level": "low",
     },
     "clean_caches": {
         "scope": "Temporary files, shader caches, or browser/dev caches (cookies, logins & projects untouched)",
         "reversible": False,
+        "reversibility": "rebuildable",
         "requires_restart": False,
         "risk_level": "low",
     },
     "set_power_plan": {
         "scope": "Windows Active Power Scheme (powercfg /setactive)",
         "reversible": True,
+        "reversibility": "reversible",
         "requires_restart": False,
         "risk_level": "low",
     },
     "activate_profile": {
-        "scope": "Power plan + background EcoQoS throttling + idle RAM trimming",
+        "scope": "Power plan + background EcoQoS throttling + idle RAM trimming (saves pre-session state)",
         "reversible": True,
+        "reversibility": "reversible",
         "requires_restart": False,
         "risk_level": "low",
     },
     "enable_eco_qos": {
-        "scope": "Target background process priority & EcoQoS efficiency mode",
+        "scope": "Non-foreground target background process priority & EcoQoS efficiency mode",
         "reversible": True,
+        "reversibility": "reversible",
         "requires_restart": False,
         "risk_level": "low",
     },
     "flush_dns": {
         "scope": "Windows local DNS resolver cache (ipconfig /flushdns)",
-        "reversible": True,
+        "reversible": False,
+        "reversibility": "rebuildable",
         "requires_restart": False,
         "risk_level": "low",
     },
     "enable_game_mode": {
         "scope": "HKCU\\Software\\Microsoft\\GameBar\\AutoGameModeEnabled",
         "reversible": True,
+        "reversibility": "reversible",
         "requires_restart": False,
         "risk_level": "low",
     },
     "defender_quick_scan": {
         "scope": "Windows Defender MpCmdRun.exe -Scan -ScanType 1 (read-only threat scan)",
         "reversible": True,
+        "reversibility": "read_only",
         "requires_restart": False,
         "risk_level": "read_only",
     },
     "defender_full_scan": {
         "scope": "Windows Defender MpCmdRun.exe -Scan -ScanType 2 (full drive scan)",
         "reversible": True,
+        "reversibility": "read_only",
         "requires_restart": False,
         "risk_level": "read_only",
     },
     "defender_status": {
         "scope": "Read-only query of Windows Defender protection state",
         "reversible": True,
+        "reversibility": "read_only",
         "requires_restart": False,
         "risk_level": "read_only",
     },
     "defender_update_signatures": {
         "scope": "Windows Defender MpCmdRun.exe -SignatureUpdate",
-        "reversible": True,
+        "reversible": False,
+        "reversibility": "irreversible",
         "requires_restart": False,
         "risk_level": "low",
     },
     "close_app": {
-        "scope": "Gracefully terminates the specified non-system user process",
+        "scope": "Sends WM_CLOSE graceful close signal first; force-terminate only if confirmed",
         "reversible": False,
+        "reversibility": "irreversible",
         "requires_restart": False,
         "risk_level": "medium",
     },
     "open_windows_page": {
         "scope": "Launches built-in Windows Settings / Control Panel page (no changes made)",
         "reversible": True,
+        "reversibility": "read_only",
         "requires_restart": False,
         "risk_level": "read_only",
     },
@@ -126,6 +140,7 @@ def _enrich_item_safety(item: ActionPlanItem) -> ActionPlanItem:
     if not item.scope:
         item.scope = meta.get("scope", "Scoped Windows operation")
     item.reversible = meta.get("reversible", item.reversible)
+    item.reversibility = meta.get("reversibility", "reversible" if item.reversible else "irreversible")
     item.requires_restart = meta.get("requires_restart", item.requires_restart)
     item.risk_level = meta.get("risk_level", item.risk_level)
     return item
@@ -786,17 +801,18 @@ async def _query_gemini(
     }
 
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    api_key = get_gemini_api_key()
     async with httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.post(
             url,
-            params={"key": GEMINI_API_KEY},
+            params={"key": api_key},
             json=payload,
         )
         if resp.status_code in (404, 504) and GEMINI_MODEL != "gemini-3-flash-preview":
             fallback_url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent"
             resp = await client.post(
                 fallback_url,
-                params={"key": GEMINI_API_KEY},
+                params={"key": api_key},
                 json=payload,
             )
         resp.raise_for_status()
@@ -865,7 +881,7 @@ async def handle_nlp_query(query: str, history: Optional[list[ChatTurn]] = None)
         return fast
 
     digest = _build_compact_digest()
-    if GEMINI_API_KEY:
+    if get_gemini_api_key():
         try:
             res = await _query_gemini(query=query, audio_bytes=None, mime_type="", digest=digest, history=history)
             log_command("text", query, res.intent, res.answer)
@@ -894,12 +910,12 @@ async def handle_nlp_query(query: str, history: Optional[list[ChatTurn]] = None)
 
 async def handle_voice_query(audio_bytes: bytes, mime_type: str, history: Optional[list[ChatTurn]] = None) -> NlpResponse:
     digest = _build_compact_digest()
-    if not GEMINI_API_KEY:
+    if not get_gemini_api_key():
         ans, findings, recs = _diagnose_from_digest("", digest)
         return NlpResponse(
             source="fallback",
             transcript="",
-            answer=f"GEMINI_API_KEY is not configured for voice transcription, so here is a live read-only diagnosis instead: {ans}",
+            answer=f"Gemini API key is not configured yet (add it in Settings), so here is a live read-only diagnosis instead: {ans}",
             intent="config_missing",
             findings=findings,
             action_plan=_build_action_plan("Recommended Fixes", "Live PC diagnosis.", recs, allow_auto=False),

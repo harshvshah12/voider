@@ -1,9 +1,11 @@
 import React, { useState } from "react";
-import { Cpu, HardDrive, Lightning, Memory, Pulse, GraphicsCard } from "@phosphor-icons/react";
+import { BatteryCharging, Cpu, HardDrive, Lightning, Memory, Pulse, GraphicsCard, Thermometer } from "@phosphor-icons/react";
 import type {
   ExecutionResult,
   FlightRecorderPoint,
+  HardwareHealthSnapshot,
   ModeProfile,
+  PerformanceIntelligenceResponse,
   SystemReport,
   TelemetrySnapshot,
 } from "../types/voider";
@@ -15,6 +17,8 @@ interface OverviewViewProps {
   ring: FlightRecorderPoint[];
   latestReport: SystemReport | null;
   profiles: ModeProfile[];
+  hardwareHealth: HardwareHealthSnapshot | null;
+  intelligence: PerformanceIntelligenceResponse | null;
   onGenerateReport: () => Promise<void>;
   onActivateProfile: (profileId: string) => Promise<void>;
   onActionExecuted: (results: ExecutionResult[]) => void;
@@ -26,6 +30,8 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   ring,
   latestReport,
   profiles,
+  hardwareHealth,
+  intelligence,
   onGenerateReport,
   onActivateProfile,
   onActionExecuted,
@@ -246,6 +252,96 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Intelligent Performance Engine + Hardware Health Strip */}
+      {(intelligence || hardwareHealth) && (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+          {intelligence && (
+            <div className="rounded-2xl border border-[#272727] bg-[#181818] p-4 lg:col-span-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="caption-1 text-[#56A8C9]">Performance intelligence engine</span>
+                  <h2 className="title-2 mt-0.5 text-[#F4F4F5]">{intelligence.summary}</h2>
+                </div>
+                <span className="rounded border border-[#313131] bg-[#1F1F1F] px-2.5 py-1 caption-2 text-[#A1A1AA]">
+                  {intelligence.workload_classification}
+                </span>
+              </div>
+              <div className="mt-3 space-y-2">
+                {intelligence.insights.slice(0, 3).map((ins) => (
+                  <div
+                    key={ins.id}
+                    className={`rounded-xl border p-3 ${
+                      ins.severity === "critical"
+                        ? "border-[#F87171]/40 bg-[#1F1F1F]"
+                        : ins.severity === "warning"
+                          ? "border-[#EAB308]/40 bg-[#1F1F1F]"
+                          : "border-[#272727] bg-[#1F1F1F]"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="title-3 text-[#F4F4F5]">{ins.title}</span>
+                      <span className="caption-2 text-[#71717A]">{ins.confidence} confidence</span>
+                    </div>
+                    <p className="caption-2 mt-1 text-[#A1A1AA]">{ins.observation}</p>
+                    <p className="caption-2 mt-1 text-[#71717A]">{ins.root_cause}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {hardwareHealth && (
+            <div className="rounded-2xl border border-[#272727] bg-[#181818] p-4 space-y-3">
+              <div>
+                <span className="caption-1 text-[#56A8C9]">Hardware health & thermals</span>
+                <h2 className="title-2 mt-0.5 text-[#F4F4F5]">Sensors & wear</h2>
+              </div>
+              <div className="rounded-xl border border-[#272727] bg-[#1F1F1F] p-3">
+                <div className="flex items-center justify-between">
+                  <span className="caption-2 text-[#A1A1AA] flex items-center gap-1.5">
+                    <Thermometer size={14} className="text-[#56A8C9]" />
+                    <span>CPU Package</span>
+                  </span>
+                  <span className="font-mono caption-1 tabular-nums text-[#F4F4F5]">
+                    {hardwareHealth.cpu_thermal.value_c !== null
+                      ? `${hardwareHealth.cpu_thermal.value_c.toFixed(1)}°C`
+                      : "Unavailable"}
+                  </span>
+                </div>
+                <p className="caption-2 mt-1 text-[#71717A]">{hardwareHealth.cpu_thermal.note}</p>
+              </div>
+
+              <div className="rounded-xl border border-[#272727] bg-[#1F1F1F] p-3">
+                <div className="flex items-center justify-between">
+                  <span className="caption-2 text-[#A1A1AA] flex items-center gap-1.5">
+                    <BatteryCharging size={14} className="text-[#4ADE80]" />
+                    <span>Battery</span>
+                  </span>
+                  <span className="font-mono caption-1 tabular-nums text-[#F4F4F5]">
+                    {hardwareHealth.battery.present
+                      ? `${hardwareHealth.battery.charge_percent ?? "--"}%${hardwareHealth.battery.wear_percent != null ? ` · ${hardwareHealth.battery.wear_percent}% wear` : ""}`
+                      : "AC / Desktop"}
+                  </span>
+                </div>
+                <p className="caption-2 mt-1 text-[#71717A]">{hardwareHealth.battery.status}</p>
+              </div>
+
+              {hardwareHealth.storage_drives.slice(0, 2).map((drv, i) => (
+                <div key={i} className="rounded-xl border border-[#272727] bg-[#1F1F1F] p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate caption-2 text-[#F4F4F5]">{drv.friendly_name}</span>
+                    <span className="font-mono caption-2 tabular-nums text-[#56A8C9] shrink-0">
+                      {drv.health_status}
+                      {drv.temperature_c != null ? ` · ${drv.temperature_c}°C` : ""}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Latest Report Bottlenecks Strip */}
       {latestReport && (

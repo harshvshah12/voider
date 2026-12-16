@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import time
 import winreg
-from typing import Any
+from typing import Any, Optional
 import uuid
 
 import psutil
@@ -289,26 +289,66 @@ def scan_cleanable_caches() -> CacheScanResponse:
     )
 
 
+def _get_foreground_pid_and_name() -> tuple[Optional[int], str]:
+    try:
+        hwnd = ctypes.windll.user32.GetForegroundWindow()
+        if not hwnd:
+            return None, ""
+        pid = wintypes.DWORD(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value <= 4:
+            return None, ""
+        pname = psutil.Process(pid.value).name().lower()
+        return int(pid.value), pname
+    except Exception:
+        return None, ""
+
+
 def clean_selected_caches(target_ids: list[str]) -> ExecutionResult:
     scan = scan_cleanable_caches()
     by_id = {t.id: t for t in scan.targets}
     selected = [by_id[tid] for tid in target_ids if tid in by_id and by_id[tid].safe_auto_clean]
 
     total_freed_mb = 0.0
+    total_files = 0
+    had_non_empty = any(t.size_mb > 0.1 for t in selected)
     cleaned_items: list[str] = []
     for target in selected:
         freed_mb, files = _delete_directory_contents(Path(target.path))
         total_freed_mb += freed_mb
+        total_files += files
         cleaned_items.append(f"{target.name}: {freed_mb:.1f} MB ({files} files)")
 
     total_freed_mb = round(total_freed_mb, 2)
-    msg = (
-        f"Cleaned {len(cleaned_items)} cache targets and reclaimed {total_freed_mb:.1f} MB."
-        if cleaned_items
-        else "No eligible safe cache targets were selected or files were actively locked by running apps."
+    nothing_freed = had_non_empty and total_freed_mb == 0.0 and total_files == 0
+    if not selected:
+        return ExecutionResult(
+            ok=False,
+            status="failed",
+            action_id="clean_caches",
+            message="No eligible safe cache targets were selected.",
+            details={"cleaned": []},
+        )
+    if nothing_freed:
+        return ExecutionResult(
+            ok=False,
+            status="failed",
+            action_id="clean_caches",
+            message="Selected cache files could not be removed because they are actively locked by running apps.",
+            details={"cleaned": cleaned_items},
+        )
+
+    record_rollback(
+        action_type="clean_caches",
+        target=f"{len(selected)} cache target(s)",
+        previous_state={"target_ids": [t.id for t in selected]},
+        new_state={"reclaimed_mb": total_freed_mb, "files": total_files},
+        summary=f"Cleaned {len(selected)} cache targets ({total_freed_mb:.1f} MB freed).",
     )
+    msg = f"Cleaned {len(cleaned_items)} cache targets and reclaimed {total_freed_mb:.1f} MB."
     return ExecutionResult(
         ok=True,
+        status="applied",
         action_id="clean_caches",
         message=msg,
         reclaimed_disk_mb=total_freed_mb,
@@ -320,14 +360,16 @@ def trim_background_working_sets(
     target_processes: list[str] | None = None,
     min_rss_mb: float = 45.0,
 ) -> ExecutionResult:
-    """Safely trim physical working sets of non-protected, non-whitelisted background processes."""
+    """Safely trim physical working sets of idle, non-foreground, non-whitelisted background processes."""
     whitelist = set(get_whitelist())
+    fg_pid, fg_name = _get_foreground_pid_and_name()
     psapi = ctypes.windll.psapi
     kernel32 = ctypes.windll.kernel32
     before_avail_mb = psutil.virtual_memory().available / (1024 ** 2)
 
     trimmed_names: dict[str, float] = {}
     skipped_protected = 0
+    skipped_active = 0
     target_set = {t.lower() for t in target_processes} if target_processes else None
 
     for proc in psutil.process_iter(["pid", "name", "memory_info"]):
@@ -339,9 +381,17 @@ def trim_background_working_sets(
             if pname in PROTECTED_SYSTEM_PROCESSES:
                 skipped_protected += 1
                 continue
+            if pid == fg_pid or (fg_name and pname == fg_name and target_set is None):
+                skipped_active += 1
+                continue
             if target_set is None and pname in whitelist:
                 continue
             if target_set is not None and pname not in target_set:
+                continue
+
+            # Skip processes actively burning CPU so active builds/renders aren't hit with page faults
+            if target_set is None and proc.cpu_percent(interval=None) > 2.5:
+                skipped_active += 1
                 continue
 
             mem = proc.info["memory_info"]
@@ -364,26 +414,53 @@ def trim_background_working_sets(
     delta_mb = round(max(0.0, after_avail_mb - before_avail_mb), 1)
     top_trimmed = sorted(trimmed_names.items(), key=lambda kv: kv[1], reverse=True)[:8]
 
+    record_rollback(
+        action_type="trim_working_sets",
+        target=f"{len(trimmed_names)} idle app group(s)",
+        previous_state={},
+        new_state={"reclaimed_ram_mb": delta_mb, "skipped_active": skipped_active},
+        summary=f"Trimmed {len(trimmed_names)} idle background groups (+{delta_mb:.1f} MB OS available; skipped {skipped_active} active/foreground).",
+    )
+
     return ExecutionResult(
         ok=True,
+        status="applied",
         action_id="trim_working_sets",
-        message=f"Trimmed {len(trimmed_names)} background app groups; OS available RAM increased by {delta_mb:.1f} MB.",
+        message=(
+            f"Trimmed {len(trimmed_names)} idle background app groups (protected {skipped_active} active/foreground); "
+            f"OS available RAM changed by +{delta_mb:.1f} MB."
+        ),
         reclaimed_ram_mb=delta_mb,
         details={
             "trimmed_groups": [{"name": k, "touched_rss_mb": round(v, 1)} for k, v in top_trimmed],
             "protected_skipped": skipped_protected,
+            "active_skipped": skipped_active,
         },
     )
 
 
-def set_process_efficiency_mode(process_name: str, enable: bool = True) -> ExecutionResult:
-    """Toggle Windows 11 EcoQoS (Efficiency Mode) + BelowNormal priority on a non-system process."""
+def set_process_efficiency_mode(
+    process_name: str,
+    enable: bool = True,
+    allow_foreground: bool = False,
+) -> ExecutionResult:
+    """Toggle Windows 11 EcoQoS (Efficiency Mode) + BelowNormal priority on a non-foreground, non-system process."""
     target = process_name.strip().lower()
     if target in PROTECTED_SYSTEM_PROCESSES:
         return ExecutionResult(
             ok=False,
+            status="failed",
             action_id="enable_eco_qos",
             message=f"{process_name} is a protected Windows system process and cannot be throttled.",
+        )
+
+    fg_pid, fg_name = _get_foreground_pid_and_name()
+    if enable and not allow_foreground and fg_name and fg_name == target:
+        return ExecutionResult(
+            ok=False,
+            status="failed",
+            action_id="enable_eco_qos",
+            message=f"{process_name} is currently your active foreground window and was protected from Efficiency Mode.",
         )
 
     kernel32 = ctypes.windll.kernel32
@@ -398,7 +475,7 @@ def set_process_efficiency_mode(process_name: str, enable: bool = True) -> Execu
             if (proc.info["name"] or "").lower() != target:
                 continue
             pid = proc.info["pid"]
-            if pid == os.getpid():
+            if pid == os.getpid() or (enable and not allow_foreground and pid == fg_pid):
                 continue
             handle = kernel32.OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
             if not handle:
@@ -422,8 +499,9 @@ def set_process_efficiency_mode(process_name: str, enable: bool = True) -> Execu
     if affected == 0:
         return ExecutionResult(
             ok=False,
+            status="failed",
             action_id="enable_eco_qos",
-            message=f"No accessible running processes matched '{process_name}'.",
+            message=f"No accessible running background processes matched '{process_name}'.",
         )
 
     mode_str = "enabled" if enable else "restored to normal priority"
@@ -436,6 +514,7 @@ def set_process_efficiency_mode(process_name: str, enable: bool = True) -> Execu
     )
     return ExecutionResult(
         ok=True,
+        status="applied",
         action_id="enable_eco_qos",
         message=f"Efficiency Mode (EcoQoS) {mode_str} across {affected} instances of {process_name}.",
         rollback_id=rid,
@@ -528,38 +607,10 @@ def set_power_plan(plan: str) -> ExecutionResult:
     )
 
 
-def toggle_startup_item(name: str, enable: bool) -> ExecutionResult:
-    subkey = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
-    # Byte[0]=2 enabled, Byte[0]=3 disabled in Windows StartupApproved binary blob (12 bytes)
-    enabled_blob = bytes([2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-    disabled_blob = bytes([3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-    try:
-        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, subkey) as key:
-            prev_val = None
-            try:
-                prev_val, _ = winreg.QueryValueEx(key, name)
-            except OSError:
-                prev_val = enabled_blob
-            winreg.SetValueEx(key, name, 0, winreg.REG_BINARY, enabled_blob if enable else disabled_blob)
-        rid = record_rollback(
-            action_type="startup_item",
-            target=name,
-            previous_state={"enabled": not enable},
-            new_state={"enabled": enable},
-            summary=f"{'Enabled' if enable else 'Disabled'} startup entry '{name}'",
-        )
-        return ExecutionResult(
-            ok=True,
-            action_id="toggle_startup_item",
-            message=f"Startup item '{name}' {'enabled' if enable else 'disabled'} safely via StartupApproved.",
-            rollback_id=rid,
-        )
-    except Exception as exc:
-        return ExecutionResult(
-            ok=False,
-            action_id="toggle_startup_item",
-            message=f"Failed to modify startup entry '{name}': {exc}",
-        )
+def toggle_startup_item(name: str, enable: bool, location: str | None = None) -> ExecutionResult:
+    from .startup_service import toggle_startup_entry
+
+    return toggle_startup_entry(name=name, location=location, enable=enable)
 
 
 def flush_dns_cache() -> ExecutionResult:
@@ -596,43 +647,102 @@ def flush_dns_cache() -> ExecutionResult:
 def activate_mode_profile(profile_id: str) -> ExecutionResult:
     prof = MODE_PROFILES.get(profile_id.lower().strip())
     if not prof:
-        return ExecutionResult(ok=False, action_id="activate_profile", message=f"Unknown profile '{profile_id}'.")
+        return ExecutionResult(
+            ok=False,
+            status="failed",
+            action_id="activate_profile",
+            message=f"Unknown profile '{profile_id}'.",
+        )
 
-    notes: list[str] = []
+    # Capture current power plan GUID for session rollback
+    prev_guid = ""
+    try:
+        prev_res = subprocess.run(
+            ["powercfg", "/getactivescheme"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        for token in prev_res.stdout.split():
+            if len(token) == 36 and token.count("-") == 4:
+                prev_guid = token
+                break
+    except Exception:
+        pass
+
+    succeeded: list[str] = []
+    failed: list[str] = []
     reclaimed_mb = 0.0
     needs_elev = False
+    eco_throttled_names: list[str] = []
 
     pp_res = set_power_plan(prof["power_plan"])
-    notes.append(pp_res.message)
+    if pp_res.ok:
+        succeeded.append(pp_res.message)
+    else:
+        failed.append(pp_res.message)
 
     if prof.get("trim_ram"):
         trim_res = trim_background_working_sets()
         reclaimed_mb += trim_res.reclaimed_ram_mb
-        notes.append(trim_res.message)
+        if trim_res.ok:
+            succeeded.append(trim_res.message)
+        else:
+            failed.append(trim_res.message)
 
-    throttled_apps = 0
     for app_name in prof.get("eco_qos_targets", []):
         eco_res = set_process_efficiency_mode(app_name, enable=True)
         if eco_res.ok:
-            throttled_apps += 1
-    if throttled_apps > 0:
-        notes.append(f"Applied Efficiency Mode (EcoQoS) to {throttled_apps} background app groups.")
+            eco_throttled_names.append(app_name)
+    if eco_throttled_names:
+        succeeded.append(f"Applied Efficiency Mode (EcoQoS) to {len(eco_throttled_names)} background app group(s).")
 
     if prof.get("flush_standby"):
         sb_res = flush_standby_ram()
         if sb_res.ok:
             reclaimed_mb += sb_res.reclaimed_ram_mb
-        elif sb_res.requires_elevation:
-            needs_elev = True
-        notes.append(sb_res.message)
+            succeeded.append(sb_res.message)
+        else:
+            if sb_res.requires_elevation:
+                needs_elev = True
+            failed.append(sb_res.message)
 
+    if not succeeded:
+        status_str = "failed"
+        ok = False
+    elif failed or needs_elev:
+        status_str = "partial"
+        ok = True
+    else:
+        status_str = "applied"
+        ok = True
+
+    rid = record_rollback(
+        action_type="activate_profile",
+        target=prof["name"],
+        previous_state={"power_guid": prev_guid, "eco_targets": eco_throttled_names},
+        new_state={"profile_id": prof["id"], "status": status_str},
+        summary=f"Activated {prof['name']} ({status_str})",
+    )
+
+    msg_parts = succeeded + ([f"Pending/Skipped: {' '.join(failed)}"] if failed else [])
     return ExecutionResult(
-        ok=True,
+        ok=ok,
+        status=status_str,  # type: ignore[arg-type]
         action_id="activate_profile",
-        message=f"Activated {prof['name']}. " + " ".join(notes),
+        message=f"{prof['name']} ({status_str}): " + " ".join(msg_parts),
         reclaimed_ram_mb=round(reclaimed_mb, 1),
         requires_elevation=needs_elev,
-        details={"profile": prof["id"], "steps": notes},
+        rollback_id=rid,
+        details={
+            "profile": prof["id"],
+            "status": status_str,
+            "succeeded": succeeded,
+            "failed": failed,
+        },
     )
 
 
@@ -771,44 +881,96 @@ def update_defender_signatures() -> ExecutionResult:
         return ExecutionResult(ok=False, action_id="defender_update_signatures", message=f"Signature update failed: {exc}")
 
 
-def close_user_application(process_name: str) -> ExecutionResult:
+def _send_wm_close_to_pids(target_pids: set[int]) -> int:
+    """Sends WM_CLOSE to top-level windows belonging to target_pids for graceful shutdown."""
+    WM_CLOSE = 0x0010
+    user32 = ctypes.windll.user32
+    sent = 0
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _cb(hwnd, _lparam):
+        nonlocal sent
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if int(pid.value) in target_pids and user32.IsWindowVisible(hwnd):
+            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+            sent += 1
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    return sent
+
+
+def close_user_application(process_name: str, force: bool = False) -> ExecutionResult:
     target = process_name.strip().lower()
     if not target:
-        return ExecutionResult(ok=False, action_id="close_app", message="No application name specified.")
-    if not target.endswith(".exe"):
-        target_exe = f"{target}.exe"
-    else:
-        target_exe = target
+        return ExecutionResult(ok=False, status="failed", action_id="close_app", message="No application name specified.")
+    target_exe = target if target.endswith(".exe") else f"{target}.exe"
 
     if target_exe in PROTECTED_SYSTEM_PROCESSES or target in PROTECTED_SYSTEM_PROCESSES:
         return ExecutionResult(
             ok=False,
+            status="failed",
             action_id="close_app",
-            message=f"{process_name} is a protected OS or Voider process and cannot be terminated.",
+            message=f"{process_name} is a protected OS or Voider process and cannot be closed.",
         )
 
-    closed = 0
+    matched: list[psutil.Process] = []
     for proc in psutil.process_iter(["pid", "name"]):
         try:
             pname = (proc.info["name"] or "").lower()
             if pname == target_exe or pname.replace(".exe", "") == target.replace(".exe", ""):
                 if proc.info["pid"] == os.getpid():
                     continue
-                proc.terminate()
-                closed += 1
+                matched.append(proc)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
 
-    if closed == 0:
+    if not matched:
         return ExecutionResult(
             ok=False,
+            status="failed",
             action_id="close_app",
             message=f"No running user process matched '{process_name}'.",
         )
+
+    pids = {p.pid for p in matched}
+    wm_sent = _send_wm_close_to_pids(pids)
+
+    # Wait up to 2.5s for graceful exit before checking remaining processes
+    gone, alive = psutil.wait_procs(matched, timeout=2.5 if wm_sent > 0 else 0.2)
+    if not alive:
+        return ExecutionResult(
+            ok=True,
+            status="applied",
+            action_id="close_app",
+            message=f"Gracefully closed {len(gone)} process(es) matching {target_exe}.",
+        )
+
+    if not force:
+        return ExecutionResult(
+            ok=False,
+            status="partial",
+            action_id="close_app",
+            message=(
+                f"Sent graceful close (WM_CLOSE) to {target_exe}; {len(gone)} exited and {len(alive)} remain open "
+                "(may have unsaved work or background helpers). Re-run with force=true to terminate."
+            ),
+            details={"requires_force_confirm": True, "remaining": len(alive)},
+        )
+
+    terminated = 0
+    for proc in alive:
+        try:
+            proc.terminate()
+            terminated += 1
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
     return ExecutionResult(
-        ok=True,
+        ok=(len(gone) + terminated) > 0,
+        status="applied",
         action_id="close_app",
-        message=f"Sent graceful close signal to {closed} process(es) matching {target_exe}.",
+        message=f"Closed {len(gone)} gracefully and terminated {terminated} remaining process(es) for {target_exe}.",
     )
 
 
@@ -889,13 +1051,20 @@ def execute_action(action_id: str, params: dict[str, Any]) -> ExecutionResult:
     if action_id == "defender_update_signatures":
         return update_defender_signatures()
     if action_id == "close_app":
-        return close_user_application(str(params.get("process_name", "")))
+        return close_user_application(
+            str(params.get("process_name", "")),
+            force=bool(params.get("force", False)),
+        )
     if action_id == "open_windows_page":
         return open_windows_page(str(params.get("page", "windowsdefender")))
     if action_id == "set_power_plan":
         return set_power_plan(str(params.get("plan", "balanced")))
     if action_id == "toggle_startup_item":
-        return toggle_startup_item(str(params.get("name", "")), bool(params.get("enable", False)))
+        return toggle_startup_item(
+            str(params.get("name", "")),
+            bool(params.get("enable", False)),
+            location=params.get("location"),
+        )
     if action_id == "flush_dns":
         return flush_dns_cache()
     if action_id == "activate_profile":
@@ -950,12 +1119,37 @@ def undo_rollback(rollback_id: int) -> ExecutionResult:
             return ExecutionResult(ok=True, action_id="rollback", message=f"Reverted Efficiency Mode on {row['target']}.")
         return res
 
-    if atype == "startup_item":
-        res = toggle_startup_item(row["target"], enable=bool(prev.get("enabled", True)))
+    if atype in ("startup_item", "toggle_startup") and prev.get("location"):
+        from .startup_service import toggle_startup_entry
+
+        res = toggle_startup_entry(row["target"], prev["location"], bool(prev.get("enabled", True)))
         if res.ok:
             mark_rollback_undone(rollback_id)
-            return ExecutionResult(ok=True, action_id="rollback", message=f"Restored startup state for {row['target']}.")
+            return ExecutionResult(ok=True, action_id="rollback", message=f"Restored startup item '{row['target']}'.")
         return res
+
+    if atype == "activate_profile":
+        restored: list[str] = []
+        if prev.get("power_guid"):
+            p_res = subprocess.run(
+                ["powercfg", "/setactive", prev["power_guid"]],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if p_res.returncode == 0:
+                restored.append("previous power plan")
+        for app_name in prev.get("eco_targets", []):
+            e_res = set_process_efficiency_mode(app_name, enable=False, allow_foreground=True)
+            if e_res.ok:
+                restored.append(app_name)
+        mark_rollback_undone(rollback_id)
+        return ExecutionResult(
+            ok=True,
+            action_id="rollback",
+            message=f"Restored pre-profile session state ({', '.join(restored) or 'completed'}).",
+        )
 
     if atype == "game_mode":
         try:
@@ -973,15 +1167,6 @@ def undo_rollback(rollback_id: int) -> ExecutionResult:
         if res.ok:
             mark_rollback_undone(rollback_id)
             return ExecutionResult(ok=True, action_id="rollback", message="Reverted previous System Optimization settings.")
-        return res
-
-    if atype == "toggle_startup" and prev.get("location"):
-        from .storage_tools import toggle_startup_item as storage_toggle_startup
-
-        res = storage_toggle_startup(row["target"], prev["location"], bool(prev.get("enabled", True)))
-        if res.ok:
-            mark_rollback_undone(rollback_id)
-            return ExecutionResult(ok=True, action_id="rollback", message=f"Restored startup item '{row['target']}'.")
         return res
 
     return ExecutionResult(ok=False, action_id="rollback", message=f"Rollback not supported for '{atype}'.")

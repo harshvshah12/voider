@@ -12,8 +12,8 @@ from .models import (
     LogsAuditResponse,
     SettingAuditItem,
     SettingsAuditResponse,
-    StartupItem,
 )
+from .startup_service import list_all_startup_items
 
 # Real Windows Event ID knowledge base for plain-English diagnostics.
 EVENT_KNOWLEDGE_BASE: dict[int, tuple[str, str, str, str | None]] = {
@@ -250,64 +250,6 @@ def _read_reg_str(root: int, path: str, name: str, default: str = "") -> str:
         return default
 
 
-def _list_startup_items() -> list[StartupItem]:
-    items: list[StartupItem] = []
-    approved_disabled: set[str] = set()
-    try:
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
-        ) as key:
-            i = 0
-            while True:
-                try:
-                    name, raw_val, _ = winreg.EnumValue(key, i)
-                    i += 1
-                    if isinstance(raw_val, (bytes, bytearray)) and len(raw_val) > 0:
-                        # In Windows StartupApproved, byte 0 != 2 (e.g., 3, 7) means disabled
-                        if raw_val[0] not in (2, 6):
-                            approved_disabled.add(name.lower())
-                except OSError:
-                    break
-    except Exception:
-        pass
-
-    run_locations = [
-        (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", "HKCU Run"),
-        (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Run", "HKLM Run"),
-    ]
-    for root, subkey, label in run_locations:
-        try:
-            with winreg.OpenKey(root, subkey) as key:
-                i = 0
-                while True:
-                    try:
-                        name, cmd, _ = winreg.EnumValue(key, i)
-                        i += 1
-                        cmd_str = str(cmd)
-                        lower_cmd = cmd_str.lower()
-                        impact = "low"
-                        if any(h in lower_cmd for h in ("onedrive", "teams", "steam", "epic", "discord", "adobe", "docker")):
-                            impact = "high"
-                        elif any(m in lower_cmd for m in ("spotify", "updater", "helper", "chrome", "edge")):
-                            impact = "medium"
-                        items.append(
-                            StartupItem(
-                                name=name,
-                                command=cmd_str,
-                                location=label,
-                                enabled=name.lower() not in approved_disabled,
-                                impact_estimate=impact,
-                            )
-                        )
-                    except OSError:
-                        break
-        except Exception:
-            continue
-
-    return items
-
-
 def audit_pc_settings() -> SettingsAuditResponse:
     guid, plan_name = _get_active_power_plan()
     settings: list[SettingAuditItem] = []
@@ -445,7 +387,7 @@ def audit_pc_settings() -> SettingsAuditResponse:
         )
     )
 
-    startup_items = _list_startup_items()
+    startup_items = list_all_startup_items()
 
     return SettingsAuditResponse(
         power_plan=plan_name,

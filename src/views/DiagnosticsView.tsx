@@ -42,14 +42,32 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
     }
   };
 
-  const handleToggleStartup = async (name: string, currentlyEnabled: boolean) => {
-    setBusyId(`startup_${name}`);
+  const handleToggleStartup = async (name: string, location: string, currentlyEnabled: boolean) => {
+    setBusyId(`startup_${location}_${name}`);
     try {
-      const res = await api.executeAction("toggle_startup_item", {
-        name,
-        enable: !currentlyEnabled,
-      });
-      onActionResult(res);
+      const res = await api.toggleStartup(name, location, !currentlyEnabled);
+      if (res.requires_elevation && window.voiderDesktop?.runElevatedAction) {
+        const elev = await window.voiderDesktop.runElevatedAction("toggle_startup_item", {
+          name,
+          location,
+          enable: !currentlyEnabled,
+        });
+        onActionResult({
+          ok: elev.ok,
+          status: elev.ok ? "applied" : "failed",
+          action_id: "toggle_startup_item",
+          message: elev.ok
+            ? `${!currentlyEnabled ? "Enabled" : "Disabled"} startup entry '${name}' (${location}) via UAC.`
+            : "Administrator elevation was cancelled or failed.",
+          reclaimed_ram_mb: 0,
+          reclaimed_disk_mb: 0,
+          requires_elevation: false,
+          rollback_id: null,
+          details: {},
+        });
+      } else {
+        onActionResult(res);
+      }
       await onRefresh();
     } finally {
       setBusyId(null);
@@ -190,8 +208,11 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
                   className="flex items-center justify-between gap-3 rounded-lg border border-[#272727] bg-[#1F1F1F] p-3"
                 >
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="title-3 truncate text-[#F4F4F5]">{st.name}</span>
+                      <span className="rounded border border-[#313131] bg-[#272727] px-2 py-0.5 font-mono caption-2 text-[#A1A1AA]">
+                        {st.location}
+                      </span>
                       <span className="rounded border border-[#313131] bg-[#272727] px-2 py-0.5 caption-2 text-[#A1A1AA]">
                         {st.impact_estimate} impact
                       </span>
@@ -200,8 +221,8 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
                   </div>
                   <button
                     type="button"
-                    disabled={busyId === `startup_${st.name}`}
-                    onClick={() => handleToggleStartup(st.name, st.enabled)}
+                    disabled={busyId === `startup_${st.location}_${st.name}` || st.can_toggle === false}
+                    onClick={() => handleToggleStartup(st.name, st.location, st.enabled)}
                     className={`button-xs rounded-lg border shrink-0 transition-colors duration-300 active:scale-[0.98] ${
                       st.enabled
                         ? "border-[#313131] bg-[#272727] text-[#F4F4F5] hover:border-[#EAB308]"

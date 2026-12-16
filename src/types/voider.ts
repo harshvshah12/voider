@@ -74,6 +74,12 @@ export interface ProcessGroup {
   is_protected: boolean;
   is_whitelisted: boolean;
   category: string;
+  ppid?: number | null;
+  exe_path?: string;
+  is_foreground?: boolean;
+  disk_read_kbps?: number;
+  disk_write_kbps?: number;
+  role?: "active" | "background" | "system_critical";
 }
 
 export interface TelemetrySnapshot {
@@ -153,6 +159,9 @@ export interface StartupItem {
   location: string;
   enabled: boolean;
   impact_estimate: "high" | "medium" | "low";
+  boot_delay_ms_est?: number;
+  can_toggle?: boolean;
+  requires_admin?: boolean;
 }
 
 export interface SettingsAuditResponse {
@@ -223,7 +232,9 @@ export interface ActionPlanItem {
   params: Record<string, unknown>;
   scope?: string;
   reversible?: boolean;
+  reversibility?: "reversible" | "rebuildable" | "irreversible" | "read_only";
   requires_restart?: boolean;
+  requires_signout?: boolean;
   risk_level?: "read_only" | "low" | "medium" | "high";
 }
 
@@ -267,6 +278,7 @@ export interface ExecutionResult {
   ok: boolean;
   action_id: string;
   message: string;
+  status?: "applied" | "partial" | "failed";
   reclaimed_ram_mb: number;
   reclaimed_disk_mb: number;
   requires_elevation: boolean;
@@ -345,6 +357,8 @@ export interface LargeFilesResponse {
   min_size_mb: number;
   scanned_files: number;
   total_mb: number;
+  total_matching_count?: number;
+  total_matching_mb?: number;
   items: LargeFileItem[];
 }
 
@@ -353,6 +367,7 @@ export interface DuplicateFileItem {
   name: string;
   directory: string;
   modified_at: string;
+  suggested_keep?: boolean;
 }
 
 export interface DuplicateGroup {
@@ -398,6 +413,7 @@ export interface OptimizationToggle {
   recommended_enabled: boolean;
   requires_admin: boolean;
   requires_restart: boolean;
+  requires_signout?: boolean;
   affects_all_users: boolean;
   reversible: boolean;
   risk_level: "low" | "medium";
@@ -433,6 +449,94 @@ export interface ModeProfile {
   power_plan: string;
 }
 
+export interface ThermalSensorReading {
+  label: string;
+  value_c: number | null;
+  source: "sensor" | "unavailable";
+  note: string;
+}
+
+export interface BatteryHealth {
+  present: boolean;
+  charge_percent?: number | null;
+  plugged_in?: boolean | null;
+  status: string;
+  wear_percent?: number | null;
+  design_capacity_mwh?: number | null;
+  full_charge_capacity_mwh?: number | null;
+}
+
+export interface StorageHealthItem {
+  friendly_name: string;
+  media_type: string;
+  health_status: string;
+  temperature_c?: number | null;
+  wear_percent?: number | null;
+  read_errors_uncorrected?: number | null;
+}
+
+export interface HardwareHealthSnapshot {
+  collected_at: string;
+  cpu_thermal: ThermalSensorReading;
+  battery: BatteryHealth;
+  storage_drives: StorageHealthItem[];
+  gpu_vendor_summary: string;
+  notes: string[];
+}
+
+export interface PerformanceInsight {
+  id: string;
+  category: "memory" | "cpu" | "disk" | "gpu" | "thermals" | "events";
+  severity: "ok" | "warning" | "critical";
+  title: string;
+  observation: string;
+  root_cause: string;
+  confidence: "high" | "medium" | "low";
+  recommended_action_id?: string | null;
+  recommended_label?: string | null;
+  recommended_params?: Record<string, unknown>;
+}
+
+export interface PerformanceIntelligenceResponse {
+  analyzed_minutes: number;
+  sample_count: number;
+  workload_classification: string;
+  summary: string;
+  insights: PerformanceInsight[];
+}
+
+export interface BenchmarkRun {
+  id: string;
+  created_at: string;
+  label: string;
+  power_plan: string;
+  cpu_ops_per_sec: number;
+  memory_bandwidth_mbps: number;
+  memory_latency_ns: number;
+  disk_write_mbps: number;
+  disk_read_mbps: number;
+  ui_responsiveness_ms: number;
+  composite_score: number;
+  conditions: Record<string, unknown>;
+}
+
+export interface DevStorageItem {
+  id: string;
+  kind: string;
+  name: string;
+  path: string;
+  size_mb: number;
+  age_days: number;
+  safe_to_clean: boolean;
+  note: string;
+}
+
+export interface DevStorageResponse {
+  scanned_roots: string[];
+  total_mb: number;
+  items: DevStorageItem[];
+}
+
 declare global {
   interface Window {
     voiderDesktop?: {
@@ -444,6 +548,13 @@ declare global {
       hideHud: () => Promise<void>;
       openDashboard: () => Promise<void>;
       quit: () => Promise<void>;
+      getSessionToken: () => Promise<string>;
+      getLoginPreference: () => Promise<boolean>;
+      setLoginPreference: (enabled: boolean) => Promise<boolean>;
+      runElevatedAction: (
+        actionId: string,
+        params?: Record<string, unknown>
+      ) => Promise<{ ok: boolean; exitCode?: number; error?: string }>;
       runElevatedStandbyFlush: () => Promise<{ ok: boolean; exitCode?: number; error?: string }>;
       onHudOpened: (cb: () => void) => () => void;
       onHudStartListening: (cb: () => void) => () => void;

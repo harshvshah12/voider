@@ -186,9 +186,11 @@ export const TelemetryView: React.FC<TelemetryViewProps> = ({
             <thead>
               <tr className="caption-1 text-[#71717A]">
                 <th className="py-2 pr-3">Application</th>
+                <th className="py-2 px-3">Role</th>
                 <th className="py-2 px-3">Procs</th>
                 <th className="py-2 px-3">CPU</th>
                 <th className="py-2 px-3">RAM</th>
+                <th className="py-2 px-3">Disk I/O</th>
                 <th className="py-2 px-3">VRAM</th>
                 <th className="py-2 pl-3 text-right">Controls</th>
               </tr>
@@ -197,11 +199,17 @@ export const TelemetryView: React.FC<TelemetryViewProps> = ({
               {filtered.map((proc) => (
                 <tr
                   key={proc.name}
+                  title={proc.exe_path || proc.name}
                   className="rounded-lg transition-colors duration-200 hover:bg-[#1F1F1F]"
                 >
                   <td className="py-2.5 pr-3">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="title-3 text-[#F4F4F5]">{proc.name}</span>
+                      {proc.is_foreground && (
+                        <span className="inline-flex items-center rounded border border-[#4ADE80]/40 bg-[#4ADE80]/10 px-2 py-0.5 caption-2 text-[#4ADE80]">
+                          Foreground
+                        </span>
+                      )}
                       {proc.is_protected && (
                         <span className="inline-flex items-center gap-1 rounded border border-[#313131] bg-[#272727] px-2 py-0.5 caption-2 text-[#A1A1AA]">
                           <ShieldCheck size={12} /> OS locked
@@ -214,6 +222,13 @@ export const TelemetryView: React.FC<TelemetryViewProps> = ({
                       )}
                     </div>
                   </td>
+                  <td className="py-2.5 px-3 caption-2 text-[#A1A1AA]">
+                    {proc.role === "system_critical"
+                      ? "System"
+                      : proc.role === "active"
+                        ? "Active"
+                        : "Background"}
+                  </td>
                   <td className="py-2.5 px-3 font-mono caption-2 tabular-nums text-[#A1A1AA]">
                     {proc.process_count}
                   </td>
@@ -222,6 +237,9 @@ export const TelemetryView: React.FC<TelemetryViewProps> = ({
                   </td>
                   <td className="py-2.5 px-3 font-mono body-2 tabular-nums text-[#F4F4F5]">
                     {proc.ram_mb.toFixed(0)} MB
+                  </td>
+                  <td className="py-2.5 px-3 font-mono caption-2 tabular-nums text-[#A1A1AA]">
+                    {((proc.disk_read_kbps || 0) + (proc.disk_write_kbps || 0)).toFixed(0)} KB/s
                   </td>
                   <td className="py-2.5 px-3 font-mono body-2 tabular-nums text-[#56A8C9]">
                     {proc.vram_mb > 0 ? `${proc.vram_mb.toFixed(0)} MB` : "0 MB"}

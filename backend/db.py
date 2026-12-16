@@ -58,6 +58,24 @@ def init_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS benchmarks (
+                id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                label TEXT NOT NULL,
+                power_plan TEXT NOT NULL,
+                cpu_ops_per_sec REAL NOT NULL,
+                memory_bandwidth_mbps REAL NOT NULL,
+                memory_latency_ns REAL NOT NULL,
+                disk_write_mbps REAL NOT NULL,
+                disk_read_mbps REAL NOT NULL,
+                ui_responsiveness_ms REAL NOT NULL,
+                composite_score INTEGER NOT NULL,
+                conditions_json TEXT NOT NULL
+            )
+            """
+        )
         existing = conn.execute("SELECT COUNT(*) FROM whitelist").fetchone()[0]
         if existing == 0:
             now = datetime.now(timezone.utc).isoformat()
@@ -174,5 +192,41 @@ def list_command_history(limit: int = 50) -> list[dict[str, Any]]:
     with get_conn() as conn:
         rows = conn.execute(
             "SELECT * FROM command_history ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def save_benchmark_run(row: dict[str, Any]) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO benchmarks
+            (id, created_at, label, power_plan, cpu_ops_per_sec, memory_bandwidth_mbps,
+             memory_latency_ns, disk_write_mbps, disk_read_mbps, ui_responsiveness_ms,
+             composite_score, conditions_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                row["id"],
+                row["created_at"],
+                row["label"],
+                row["power_plan"],
+                row["cpu_ops_per_sec"],
+                row["memory_bandwidth_mbps"],
+                row["memory_latency_ns"],
+                row["disk_write_mbps"],
+                row["disk_read_mbps"],
+                row["ui_responsiveness_ms"],
+                row["composite_score"],
+                json.dumps(row.get("conditions", {})),
+            ),
+        )
+        conn.commit()
+
+
+def list_benchmarks(limit: int = 20) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM benchmarks ORDER BY created_at DESC LIMIT ?", (limit,)
         ).fetchall()
         return [dict(r) for r in rows]

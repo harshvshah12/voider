@@ -9,7 +9,13 @@ contextBridge.exposeInMainWorld("voiderDesktop", {
   hideHud: () => ipcRenderer.invoke("voider:hide-hud"),
   openDashboard: () => ipcRenderer.invoke("voider:open-dashboard"),
   quit: () => ipcRenderer.invoke("voider:quit"),
-  runElevatedStandbyFlush: () => ipcRenderer.invoke("voider:elevated-standby-flush"),
+  getSessionToken: () => ipcRenderer.invoke("voider:session-token"),
+  getLoginPreference: () => ipcRenderer.invoke("voider:get-login-pref"),
+  setLoginPreference: (enabled) => ipcRenderer.invoke("voider:set-login-pref", enabled),
+  runElevatedAction: (actionId, params = {}) =>
+    ipcRenderer.invoke("voider:elevated-action", { actionId, params }),
+  runElevatedStandbyFlush: () =>
+    ipcRenderer.invoke("voider:elevated-action", { actionId: "flush_standby_list", params: {} }),
   getHotkeyStatus: () => ipcRenderer.invoke("voider:hotkey-status"),
   onHudOpened: (cb) => {
     const handler = () => cb();

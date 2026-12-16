@@ -13,7 +13,10 @@ const path = require("path");
 const fs = require("fs");
 const http = require("http");
 const zlib = require("zlib");
+const crypto = require("crypto");
 const { spawn } = require("child_process");
+
+const SESSION_TOKEN = crypto.randomBytes(32).toString("hex");
 
 // Disable Chromium GPU hardware acceleration to prevent 0xC0000005 GPU process crashes on hybrid Windows drivers.
 app.disableHardwareAcceleration();
@@ -160,11 +163,45 @@ function getCoreExePath() {
 
 function getEnvPath() {
   const candidates = [
-    path.join(process.resourcesPath || "", ".env"),
     path.join(app.getPath("userData"), ".env"),
-    path.join(__dirname, "../.env"),
+    ...(!app.isPackaged ? [path.join(__dirname, "../.env")] : []),
   ];
   return candidates.find((p) => p && fs.existsSync(p)) || "";
+}
+
+function getPrefsPath() {
+  return path.join(app.getPath("userData"), "preferences.json");
+}
+
+function readPreferences() {
+  try {
+    const raw = fs.readFileSync(getPrefsPath(), "utf8");
+    return JSON.parse(raw);
+  } catch {
+    return { openAtLogin: false };
+  }
+}
+
+function writePreferences(prefs) {
+  try {
+    fs.mkdirSync(app.getPath("userData"), { recursive: true });
+    fs.writeFileSync(getPrefsPath(), JSON.stringify(prefs, null, 2), "utf8");
+  } catch {
+    // ignore preference write failure
+  }
+}
+
+function applyLoginPreference(enabled) {
+  const prefs = readPreferences();
+  prefs.openAtLogin = Boolean(enabled);
+  writePreferences(prefs);
+  if (app.isPackaged) {
+    app.setLoginItemSettings({
+      openAtLogin: prefs.openAtLogin,
+      args: ["--tray"],
+    });
+  }
+  return prefs.openAtLogin;
 }
 
 async function ensureBackendStarted() {
@@ -175,6 +212,7 @@ async function ensureBackendStarted() {
   const childEnv = {
     ...process.env,
     VOIDER_DATA_DIR: app.getPath("userData"),
+    VOIDER_SESSION_TOKEN: SESSION_TOKEN,
     ...(envPath ? { VOIDER_ENV_PATH: envPath } : {}),
   };
 
@@ -412,14 +450,9 @@ function setupTray() {
     {
       label: "Start with Windows (Silent Tray)",
       type: "checkbox",
-      checked: app.getLoginItemSettings().openAtLogin,
+      checked: readPreferences().openAtLogin,
       click: (item) => {
-        if (app.isPackaged) {
-          app.setLoginItemSettings({
-            openAtLogin: item.checked,
-            args: ["--tray"],
-          });
-        }
+        applyLoginPreference(item.checked);
       },
     },
     { type: "separator" },
@@ -466,16 +499,26 @@ function setupIpc() {
     isQuitting = true;
     app.quit();
   });
+  ipcMain.handle("voider:session-token", () => SESSION_TOKEN);
+  ipcMain.handle("voider:get-login-pref", () => readPreferences().openAtLogin);
+  ipcMain.handle("voider:set-login-pref", (_evt, enabled) => applyLoginPreference(Boolean(enabled)));
   ipcMain.handle("voider:hotkey-status", () => ({
     registeredHotkeys,
     fallbackWatcherActive: Boolean(hotkeyWatcherProc),
   }));
-  ipcMain.handle("voider:elevated-standby-flush", async () => {
+  ipcMain.handle("voider:elevated-action", async (_evt, payload = {}) => {
+    const actionId = String(payload.actionId || "").trim();
+    const allowed = new Set(["flush_standby_list", "flush_dns", "toggle_startup_item", "set_power_plan"]);
+    if (!allowed.has(actionId)) {
+      return { ok: false, error: `Unsupported elevated action '${actionId}'` };
+    }
+    const paramsB64 = Buffer.from(JSON.stringify(payload.params || {}), "utf8").toString("base64");
     const coreExe = getCoreExePath();
+    const projectRoot = path.resolve(__dirname, "..");
     return new Promise((resolve) => {
       const cmd = coreExe
-        ? `Start-Process -FilePath '${coreExe}' -ArgumentList '--elevated-standby' -Verb RunAs -Wait -WindowStyle Hidden`
-        : `Start-Process -FilePath python -ArgumentList '"${path.resolve(__dirname, "..", "backend", "elevated_standby.py")}"' -Verb RunAs -Wait -WindowStyle Hidden`;
+        ? `Start-Process -FilePath '${coreExe}' -ArgumentList '--elevated-action','${actionId}','${paramsB64}' -Verb RunAs -Wait -WindowStyle Hidden`
+        : `Start-Process -FilePath python -WorkingDirectory '${projectRoot}' -ArgumentList '-m','backend.elevated_runner','--elevated-action','${actionId}','${paramsB64}' -Verb RunAs -Wait -WindowStyle Hidden`;
       const child = spawn("powershell.exe", ["-NoProfile", "-Command", cmd], {
         windowsHide: true,
       });
@@ -505,9 +548,11 @@ if (gotSingleInstanceLock) {
       callback(false);
     });
 
+    // Respect saved user login preference instead of forcing openAtLogin=true on every launch
+    const prefs = readPreferences();
     if (app.isPackaged) {
       app.setLoginItemSettings({
-        openAtLogin: true,
+        openAtLogin: Boolean(prefs.openAtLogin),
         args: ["--tray"],
       });
     }

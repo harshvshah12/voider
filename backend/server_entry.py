@@ -27,11 +27,10 @@ def _ensure_streams() -> Path:
 def main() -> None:
     log_path = _ensure_streams()
     try:
-        if "--elevated-standby" in sys.argv:
-            from backend.elevated_standby import purge_standby_list
+        if "--elevated-standby" in sys.argv or "--elevated-action" in sys.argv:
+            from backend.elevated_runner import main_from_cli
 
-            ok, _ = purge_standby_list()
-            sys.exit(0 if ok else 1)
+            sys.exit(main_from_cli(sys.argv[1:]))
 
         import uvicorn
         from backend.config import API_HOST, API_PORT

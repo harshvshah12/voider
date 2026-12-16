@@ -11,8 +11,12 @@ from typing import Any, Optional
 import uuid
 import winreg
 
+import psutil
+
 from .db import list_command_history, list_rollbacks, record_rollback
 from .models import (
+    DevStorageItem,
+    DevStorageResponse,
     DiskScanStatus,
     DiskTreeNode,
     DuplicateFileItem,
@@ -28,22 +32,68 @@ from .models import (
     OptimizationToggle,
     VisibleDiffItem,
 )
+from .startup_service import toggle_startup_entry
 
-# --- Safety Guards ---
+# --- Safety Guards (Dynamic OS path discovery + Scan-Approved Deletion Registry) ---
 
-PROTECTED_PATH_PREFIXES = (
-    r"c:\windows",
-    r"c:\program files",
-    r"c:\program files (x86)",
-    r"c:\programdata\microsoft",
-    r"c:\$recycle.bin",
-    r"c:\system volume information",
-)
+def _build_protected_prefixes() -> tuple[str, ...]:
+    sys_drive = os.environ.get("SystemDrive", "C:")
+    win_dir = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or f"{sys_drive}\\Windows"
+    pf = os.environ.get("ProgramFiles") or f"{sys_drive}\\Program Files"
+    pf86 = os.environ.get("ProgramFiles(x86)") or f"{sys_drive}\\Program Files (x86)"
+    progdata = os.environ.get("ProgramData") or f"{sys_drive}\\ProgramData"
+    raw = [
+        win_dir,
+        pf,
+        pf86,
+        os.path.join(progdata, "Microsoft"),
+        f"{sys_drive}\\$Recycle.Bin",
+        f"{sys_drive}\\System Volume Information",
+    ]
+    return tuple(str(Path(p)).rstrip("\\").lower() for p in raw if p)
+
+
+PROTECTED_PATH_PREFIXES = _build_protected_prefixes()
+_APPROVED_DELETE_LOCK = threading.Lock()
+_APPROVED_DELETE_PATHS: set[str] = set()
+
+
+def _register_approved_delete_paths(paths: list[str]) -> None:
+    with _APPROVED_DELETE_LOCK:
+        for p in paths:
+            try:
+                _APPROVED_DELETE_PATHS.add(str(Path(p).resolve()).lower())
+            except OSError:
+                continue
+        # Cap memory usage cleanly
+        if len(_APPROVED_DELETE_PATHS) > 15000:
+            excess = len(_APPROVED_DELETE_PATHS) - 10000
+            for item in list(_APPROVED_DELETE_PATHS)[:excess]:
+                _APPROVED_DELETE_PATHS.discard(item)
 
 
 def _is_protected_path(p: Path) -> bool:
-    norm = str(p.resolve()).lower()
+    try:
+        norm = str(p.resolve()).lower()
+    except OSError:
+        norm = str(p).lower()
     return any(norm == pref or norm.startswith(pref + "\\") for pref in PROTECTED_PATH_PREFIXES)
+
+
+def _is_permitted_user_path(p: Path) -> bool:
+    try:
+        norm = str(p.resolve()).lower()
+    except OSError:
+        return False
+    if _is_protected_path(p):
+        return False
+    home_norm = str(Path.home().resolve()).lower()
+    temp_norm = str(Path(os.environ.get("TEMP", str(Path.home()))).resolve()).lower()
+    # Allow user profile paths or non-system drive user paths that were explicitly scanned
+    sys_drive = os.environ.get("SystemDrive", "C:").lower()
+    if norm.startswith(home_norm + "\\") or norm.startswith(temp_norm + "\\"):
+        return True
+    return not norm.startswith(sys_drive + "\\")
 
 
 def _send_to_recycle_bin(path_str: str) -> bool:
@@ -391,13 +441,18 @@ def scan_large_files(root_path: Optional[str] = None, min_size_mb: float = 100.0
             continue
 
     found.sort(key=lambda x: x.size_mb, reverse=True)
+    total_matching_count = len(found)
+    total_matching_mb = round(sum(i.size_mb for i in found), 1)
     items = found[:max_results]
+    _register_approved_delete_paths([i.path for i in items])
     total_mb = round(sum(i.size_mb for i in items), 1)
     return LargeFilesResponse(
         drive=str(root),
         min_size_mb=min_size_mb,
         scanned_files=scanned,
         total_mb=total_mb,
+        total_matching_count=total_matching_count,
+        total_matching_mb=total_matching_mb,
         items=items,
     )
 
@@ -492,8 +547,18 @@ def scan_duplicate_files(root_path: Optional[str] = None, min_size_mb: float = 1
                     continue
                 size_mb = round(sz / (1024 ** 2), 2)
                 wasted_mb = round(size_mb * (len(f_list) - 1), 2)
+
+                # Rank copies so the cleanest non-Downloads copy is suggested to keep
+                def _keep_rank(fp: Path) -> tuple[int, int, int, str]:
+                    name_l = fp.name.lower()
+                    dir_l = str(fp.parent).lower()
+                    in_downloads = 1 if "\\downloads" in dir_l else 0
+                    looks_copy = 1 if (" - copy" in name_l or " (1)" in name_l or " (2)" in name_l or "copy of " in name_l) else 0
+                    return (in_downloads, looks_copy, len(fp.name), str(fp))
+
+                ranked = sorted(f_list, key=_keep_rank)
                 file_items = []
-                for fp in f_list:
+                for idx, fp in enumerate(ranked):
                     try:
                         mod = datetime.fromtimestamp(fp.stat().st_mtime, tz=timezone.utc).isoformat()
                     except OSError:
@@ -504,6 +569,7 @@ def scan_duplicate_files(root_path: Optional[str] = None, min_size_mb: float = 1
                             name=fp.name,
                             directory=str(fp.parent),
                             modified_at=mod,
+                            suggested_keep=(idx == 0),
                         )
                     )
                 groups.append(
@@ -518,6 +584,7 @@ def scan_duplicate_files(root_path: Optional[str] = None, min_size_mb: float = 1
 
     groups.sort(key=lambda g: g.wasted_mb, reverse=True)
     groups = groups[:50]
+    _register_approved_delete_paths([f.path for g in groups for f in g.files])
     return DuplicatesResponse(
         root_path=str(root_path or "User Folders (Downloads, Documents, Desktop, Pictures)"),
         scanned_files=scanned,
@@ -528,7 +595,7 @@ def scan_duplicate_files(root_path: Optional[str] = None, min_size_mb: float = 1
 
 def delete_files_safe(paths: list[str], use_recycle_bin: bool = True) -> ExecutionResult:
     if not paths:
-        return ExecutionResult(ok=False, action_id="delete_files", message="No files selected.")
+        return ExecutionResult(ok=False, status="failed", action_id="delete_files", message="No files selected.")
 
     deleted = 0
     freed_bytes = 0
@@ -536,18 +603,37 @@ def delete_files_safe(paths: list[str], use_recycle_bin: bool = True) -> Executi
 
     for raw in paths:
         p = Path(raw)
-        if not p.exists() or not p.is_file():
+        try:
+            norm = str(p.resolve()).lower()
+        except OSError:
             skipped.append(raw)
             continue
-        if _is_protected_path(p):
-            skipped.append(f"{p.name} (protected)")
+
+        if not p.exists() or not (p.is_file() or p.is_dir()):
+            skipped.append(raw)
             continue
+        if _is_protected_path(p) or not _is_permitted_user_path(p):
+            skipped.append(f"{p.name} (protected path)")
+            continue
+        with _APPROVED_DELETE_LOCK:
+            is_approved = norm in _APPROVED_DELETE_PATHS
+        if not is_approved:
+            skipped.append(f"{p.name} (not in approved scan results)")
+            continue
+
         try:
-            sz = p.stat().st_size
+            if p.is_file():
+                sz = p.stat().st_size
+            else:
+                sz = sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
             if use_recycle_bin:
                 ok = _send_to_recycle_bin(str(p))
-            else:
+            elif p.is_file():
                 p.unlink()
+                ok = True
+            else:
+                import shutil
+                shutil.rmtree(p, ignore_errors=False)
                 ok = True
             if ok:
                 deleted += 1
@@ -699,15 +785,30 @@ def scan_privacy_targets() -> PrivacyScanResponse:
     )
 
 
+def _is_process_running(exe_name: str) -> bool:
+    target = exe_name.lower()
+    for p in psutil.process_iter(["name"]):
+        try:
+            if (p.info["name"] or "").lower() == target:
+                return True
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return False
+
+
 def clean_privacy_targets(target_ids: list[str]) -> ExecutionResult:
     scan = scan_privacy_targets()
     selected = [t for t in scan.targets if t.id in set(target_ids)]
     if not selected:
-        return ExecutionResult(ok=False, action_id="clean_privacy", message="No valid privacy targets selected.")
+        return ExecutionResult(ok=False, status="failed", action_id="clean_privacy", message="No valid privacy targets selected.")
 
     freed = 0.0
     removed = 0
+    skipped_open: list[str] = []
     for t in selected:
+        if t.requires_app_close and _is_process_running(t.requires_app_close):
+            skipped_open.append(f"{t.name} ({t.requires_app_close} is still open)")
+            continue
         for p_str in t.paths:
             p = Path(p_str)
             if not p.exists() or _is_protected_path(p):
@@ -733,17 +834,29 @@ def clean_privacy_targets(target_ids: list[str]) -> ExecutionResult:
                             pass
 
     freed = round(freed, 2)
+    if skipped_open and removed == 0:
+        return ExecutionResult(
+            ok=False,
+            status="failed",
+            action_id="clean_privacy",
+            message="Close running browsers first: " + "; ".join(skipped_open),
+        )
+
     rb_id = record_rollback(
         action_type="clean_privacy",
         target=", ".join(t.id for t in selected),
         previous_state={"target_ids": target_ids},
         new_state={"freed_mb": freed, "removed_items": removed},
-        summary=f"Cleaned {len(selected)} privacy target(s) ({removed} items, {freed:.1f} MB freed).",
+        summary=f"Cleaned {len(selected) - len(skipped_open)} privacy target(s) ({removed} items, {freed:.1f} MB freed).",
     )
+    msg = f"Cleaned {removed} privacy items, freeing {freed:.1f} MB."
+    if skipped_open:
+        msg += " Skipped open apps: " + "; ".join(skipped_open)
     return ExecutionResult(
         ok=True,
+        status="partial" if skipped_open else "applied",
         action_id="clean_privacy",
-        message=f"Cleaned {removed} privacy items across {len(selected)} target(s), freeing {freed:.1f} MB.",
+        message=msg,
         reclaimed_disk_mb=freed,
         rollback_id=rb_id,
     )
@@ -1037,6 +1150,7 @@ OPTIMIZATION_SPECS: list[dict[str, Any]] = [
         "recommended": True,
         "requires_admin": False,
         "requires_restart": False,
+        "requires_signout": True,
         "affects_all_users": False,
         "is_string": True,
     },
@@ -1069,6 +1183,7 @@ def get_optimization_toggles() -> list[OptimizationToggle]:
                 recommended_enabled=s["recommended"],
                 requires_admin=s["requires_admin"],
                 requires_restart=s["requires_restart"],
+                requires_signout=bool(s.get("requires_signout", False)),
                 affects_all_users=s["affects_all_users"],
                 reversible=True,
                 risk_level="low",
@@ -1138,46 +1253,8 @@ def apply_optimization_toggles(changes: dict[str, bool]) -> tuple[ExecutionResul
 # --- 5. Startup Items Toggle & Installed Apps Uninstaller ---
 
 def toggle_startup_item(name: str, location: str, enable: bool) -> ExecutionResult:
-    """Enables or disables a Windows Startup Run item natively via StartupApproved\\Run."""
-    subkey_map = {
-        "HKCU\\Run": (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"),
-        "HKLM\\Run": (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"),
-    }
-    if location not in subkey_map:
-        return ExecutionResult(
-            ok=False,
-            action_id="toggle_startup",
-            message=f"Startup item '{name}' in '{location}' must be managed via Task Manager.",
-        )
-
-    hive, path = subkey_map[location]
-    # Windows StartupApproved binary: 02 00 ... = enabled, 03 00 ... = disabled
-    data = bytes([0x02 if enable else 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-    try:
-        with winreg.CreateKey(hive, path) as k:
-            winreg.SetValueEx(k, name, 0, winreg.REG_BINARY, data)
-        rb_id = record_rollback(
-            action_type="toggle_startup",
-            target=name,
-            previous_state={"location": location, "enabled": not enable},
-            new_state={"location": location, "enabled": enable},
-            summary=f"{'Enabled' if enable else 'Disabled'} startup item '{name}'.",
-        )
-        return ExecutionResult(
-            ok=True,
-            action_id="toggle_startup",
-            message=f"{'Enabled' if enable else 'Disabled'} startup item '{name}'.",
-            rollback_id=rb_id,
-        )
-    except PermissionError:
-        return ExecutionResult(
-            ok=False,
-            action_id="toggle_startup",
-            message=f"Administrator permission required to modify HKLM startup item '{name}'.",
-            requires_elevation=True,
-        )
-    except OSError as exc:
-        return ExecutionResult(ok=False, action_id="toggle_startup", message=str(exc))
+    """Delegates to the shared location-aware startup service."""
+    return toggle_startup_entry(name=name, location=location, enable=enable)
 
 
 def list_installed_apps() -> list[InstalledAppItem]:
@@ -1277,16 +1354,126 @@ def launch_app_uninstaller(app_id: str) -> ExecutionResult:
 
 # --- 6. Unified Operation History ---
 
-def get_operation_history(limit: int = 50) -> list[OperationHistoryItem]:
-    items: list[OperationHistoryItem] = []
-    undoable_types = {
+UNDOABLE_ACTION_TYPES = frozenset(
+    {
+        "power_plan",
         "set_power_plan",
+        "eco_qos",
         "enable_eco_qos",
         "apply_optimizations",
+        "startup_item",
         "toggle_startup",
         "toggle_fast_startup",
+        "game_mode",
         "enable_game_mode",
+        "activate_profile",
     }
+)
+
+
+def scan_dev_storage(custom_roots: Optional[list[str]] = None) -> DevStorageResponse:
+    """Finds stale node_modules, __pycache__, .venv, target/, .gradle, and large local AI model blobs."""
+    candidates: list[Path] = []
+    if custom_roots:
+        candidates = [Path(r) for r in custom_roots if Path(r).exists()]
+    else:
+        for cand in [
+            Path.home() / "projects",
+            Path(r"C:\projects"),
+            Path.home() / "Desktop",
+            Path.home() / "Documents",
+            Path.home() / ".cache" / "huggingface",
+            Path.home() / ".ollama" / "models",
+        ]:
+            if cand.exists():
+                candidates.append(cand)
+
+    items: list[DevStorageItem] = []
+    seen: set[str] = set()
+    now_ts = time.time()
+    build_dir_names = {
+        "node_modules": ("Node Dependencies", True, "Rebuildable anytime via npm/pnpm/yarn install."),
+        "__pycache__": ("Python Bytecode", True, "Rebuildable Python bytecode cache."),
+        "target": ("Rust/Maven Build", True, "Rebuildable compiler build output."),
+        ".gradle": ("Gradle Cache", True, "Rebuildable Android/Java build cache."),
+        "dist": ("Frontend Build Dist", True, "Rebuildable static output folder."),
+    }
+
+    for root in candidates:
+        stack: list[tuple[Path, int]] = [(root, 0)]
+        while stack and len(items) < 80:
+            cur, depth = stack.pop()
+            if depth > 4 or _is_protected_path(cur):
+                continue
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            lname = entry.name.lower()
+                            ep = Path(entry.path)
+                            key = str(ep).lower()
+                            if entry.is_dir(follow_symlinks=False):
+                                if lname in build_dir_names and key not in seen:
+                                    seen.add(key)
+                                    st_dir = entry.stat(follow_symlinks=False)
+                                    age_days = max(0, int((now_ts - st_dir.st_mtime) / 86400))
+                                    # Only flag larger/older build artifacts to avoid noise
+                                    sz_bytes, _ = _fast_dir_size(ep, {"cancel": False, "files_checked": 0, "bytes_scanned": 0, "current_item": ""})
+                                    sz_mb = round(sz_bytes / (1024 ** 2), 1)
+                                    if sz_mb >= 20.0:
+                                        kind, safe_clean, note = build_dir_names[lname]
+                                        items.append(
+                                            DevStorageItem(
+                                                id=f"dev_{len(items)}",
+                                                kind=kind,
+                                                name=f"{ep.parent.name}\\{entry.name}",
+                                                path=str(ep),
+                                                size_mb=sz_mb,
+                                                age_days=age_days,
+                                                safe_to_clean=safe_clean and age_days >= 14,
+                                                note=f"{note} Last modified {age_days}d ago.",
+                                            )
+                                        )
+                                elif lname not in {".git", "windows", "program files"}:
+                                    stack.append((ep, depth + 1))
+                            elif entry.is_file(follow_symlinks=False):
+                                ext = ep.suffix.lower()
+                                if ext in {".gguf", ".safetensors", ".pt", ".pth", ".onnx"} and key not in seen:
+                                    st_f = entry.stat(follow_symlinks=False)
+                                    sz_mb = round(st_f.st_size / (1024 ** 2), 1)
+                                    if sz_mb >= 100.0:
+                                        seen.add(key)
+                                        age_days = max(0, int((now_ts - st_f.st_mtime) / 86400))
+                                        items.append(
+                                            DevStorageItem(
+                                                id=f"dev_{len(items)}",
+                                                kind="AI Model / Checkpoint",
+                                                name=ep.name,
+                                                path=str(ep),
+                                                size_mb=sz_mb,
+                                                age_days=age_days,
+                                                safe_to_clean=False,
+                                                note="Local ML model weight file — review before removing.",
+                                            )
+                                        )
+                        except (PermissionError, OSError):
+                            continue
+            except (PermissionError, OSError):
+                continue
+
+    items.sort(key=lambda x: x.size_mb, reverse=True)
+    _register_approved_delete_paths([i.path for i in items])
+    return DevStorageResponse(
+        scanned_roots=[str(c) for c in candidates],
+        total_mb=round(sum(i.size_mb for i in items), 1),
+        items=items,
+    )
+
+
+def get_operation_history(limit: int = 50) -> list[OperationHistoryItem]:
+    items: list[OperationHistoryItem] = []
     for rb in list_rollbacks(limit=limit):
         undone = bool(rb["undone"])
         items.append(
@@ -1297,7 +1484,7 @@ def get_operation_history(limit: int = 50) -> list[OperationHistoryItem]:
                 action_type=rb["action_type"],
                 target=rb["target"],
                 summary=rb["summary"],
-                can_undo=(not undone) and (rb["action_type"] in undoable_types),
+                can_undo=(not undone) and (rb["action_type"] in UNDOABLE_ACTION_TYPES),
                 undone=undone,
                 rollback_id=rb["id"],
             )
