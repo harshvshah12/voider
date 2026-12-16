@@ -718,6 +718,19 @@ def _sanitize_error_text(text: str) -> str:
     return re.sub(r"([?&]key=)[^&\s'\"()]+", r"\1[REDACTED]", text)
 
 
+def _format_voice_error(exc: Exception) -> str:
+    if isinstance(exc, httpx.TimeoutException):
+        return "Gemini API timed out while transcribing audio"
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code if exc.response is not None else "error"
+        if code == 503:
+            return "Gemini API is temporarily overloaded (HTTP 503)"
+        if code == 429:
+            return "Gemini API rate limit reached (HTTP 429)"
+        return f"Gemini API returned HTTP {code}"
+    return _sanitize_error_text(str(exc))
+
+
 def _build_gen_config(model: str, response_schema: dict[str, Any]) -> dict[str, Any]:
     cfg: dict[str, Any] = {
         "responseMimeType": "application/json",
@@ -810,7 +823,7 @@ async def _query_gemini(
     }
 
     candidates = [model]
-    for fallback_model in ("gemini-3-flash-preview", "gemini-flash-latest"):
+    for fallback_model in ("gemini-3-flash-preview", "gemini-flash-lite-latest", "gemini-flash-latest"):
         if fallback_model not in candidates:
             candidates.append(fallback_model)
 
@@ -820,7 +833,7 @@ async def _query_gemini(
     last_exc: Exception | None = None
 
     for idx, candidate in enumerate(candidates):
-        timeout_sec = 12.0 if idx == 0 and len(candidates) > 1 else 25.0
+        timeout_sec = 10.0 if idx < len(candidates) - 1 else 20.0
         payload = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": parts}],
@@ -959,11 +972,11 @@ async def handle_voice_query(audio_bytes: bytes, mime_type: str, history: Option
         return res
     except Exception as exc:
         ans, findings, recs = _diagnose_from_digest("", digest)
-        safe_err = _sanitize_error_text(str(exc))
+        safe_err = _format_voice_error(exc)
         return NlpResponse(
             source="fallback",
             transcript="",
-            answer=f"Voice transcription hit an error ({safe_err}), but here is a live read-only check of your PC: {ans}",
+            answer=f"{safe_err}, so here is a live read-only check of your PC: {ans}",
             intent="voice_error",
             findings=findings,
             action_plan=_build_action_plan("Recommended Fixes", "Live PC diagnosis.", recs, allow_auto=False),
