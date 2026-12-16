@@ -1,5 +1,6 @@
 from pathlib import Path
 import os
+import secrets
 import sys
 from dotenv import load_dotenv, set_key
 
@@ -29,7 +30,7 @@ for _cand in _env_candidates:
 DB_PATH = (APPDATA_DIR / "voider.db") if IS_FROZEN else (ROOT_DIR / "voider.db")
 API_HOST = "127.0.0.1"
 API_PORT = int(os.getenv("VOIDER_API_PORT", "18420"))
-SESSION_TOKEN = os.getenv("VOIDER_SESSION_TOKEN", "").strip()
+SESSION_TOKEN = os.getenv("VOIDER_SESSION_TOKEN", "").strip() or secrets.token_hex(32)
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip().strip('"').strip("'")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"

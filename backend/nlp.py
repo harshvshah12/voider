@@ -766,41 +766,46 @@ async def _query_gemini(
     else:
         parts.append({"text": f"USER_MESSAGE: {query or ''}"})
 
+    model = get_gemini_model()
+    gen_config: dict[str, Any] = {
+        "responseMimeType": "application/json",
+        "responseSchema": {
+            "type": "OBJECT",
+            "properties": {
+                "transcript": {"type": "STRING"},
+                "answer": {"type": "STRING"},
+                "intent": {"type": "STRING"},
+                "auto_execute": {"type": "BOOLEAN"},
+                "actions": {
+                    "type": "ARRAY",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "action_id": {"type": "STRING"},
+                            "label": {"type": "STRING"},
+                            "description": {"type": "STRING"},
+                            "safety": {"type": "STRING"},
+                            "estimated_impact": {"type": "STRING"},
+                            "params_json": {"type": "STRING"},
+                        },
+                        "required": ["action_id", "label", "description", "safety", "estimated_impact"],
+                    },
+                },
+            },
+            "required": ["transcript", "answer", "intent", "auto_execute", "actions"],
+        },
+    }
+    if "3.8" in model:
+        gen_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
+    else:
+        gen_config["temperature"] = 0.15
+
     payload = {
         "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": [{"role": "user", "parts": parts}],
-        "generationConfig": {
-            "temperature": 0.15,
-            "responseMimeType": "application/json",
-            "responseSchema": {
-                "type": "OBJECT",
-                "properties": {
-                    "transcript": {"type": "STRING"},
-                    "answer": {"type": "STRING"},
-                    "intent": {"type": "STRING"},
-                    "auto_execute": {"type": "BOOLEAN"},
-                    "actions": {
-                        "type": "ARRAY",
-                        "items": {
-                            "type": "OBJECT",
-                            "properties": {
-                                "action_id": {"type": "STRING"},
-                                "label": {"type": "STRING"},
-                                "description": {"type": "STRING"},
-                                "safety": {"type": "STRING"},
-                                "estimated_impact": {"type": "STRING"},
-                                "params_json": {"type": "STRING"},
-                            },
-                            "required": ["action_id", "label", "description", "safety", "estimated_impact"],
-                        },
-                    },
-                },
-                "required": ["transcript", "answer", "intent", "auto_execute", "actions"],
-            },
-        },
+        "generationConfig": gen_config,
     }
 
-    model = get_gemini_model()
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     api_key = get_gemini_api_key()
     async with httpx.AsyncClient(timeout=30.0) as client:
@@ -810,11 +815,18 @@ async def _query_gemini(
             json=payload,
         )
         if resp.status_code in (404, 504) and model != "gemini-3-flash-preview":
+            fallback_payload = {
+                **payload,
+                "generationConfig": {
+                    k: v for k, v in gen_config.items() if k != "thinkingConfig"
+                }
+                | {"temperature": 0.15},
+            }
             fallback_url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent"
             resp = await client.post(
                 fallback_url,
                 params={"key": api_key},
-                json=payload,
+                json=fallback_payload,
             )
         resp.raise_for_status()
         body = resp.json()

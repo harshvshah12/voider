@@ -10,8 +10,11 @@ from backend.optimizer import execute_action, scan_cleanable_caches, set_process
 
 @pytest.fixture(scope="module")
 def client():
+    from backend import main as main_mod
+
     init_db()
     with TestClient(app) as c:
+        c.headers.update({"X-Voider-Token": main_mod.SESSION_TOKEN})
         yield c
 
 
@@ -182,15 +185,20 @@ def test_security_confirmation_path_guards_and_startup_locations(client, tmp_pat
         assert item.reversibility == "rebuildable"
         assert item.reversible is False
 
-    # Session token enforcement when SESSION_TOKEN is active
+    # Session token enforcement must always fail closed
     from backend import main as main_mod
 
     orig_token = main_mod.SESSION_TOKEN
     main_mod.SESSION_TOKEN = "test-secret-token"
     try:
-        assert client.get("/api/telemetry").status_code == 401
-        assert client.get("/api/telemetry", headers={"X-Voider-Token": "wrong"}).status_code == 401
-        assert client.get("/api/telemetry", headers={"X-Voider-Token": "test-secret-token"}).status_code == 200
+        with TestClient(app) as raw_client:
+            assert raw_client.get("/api/telemetry").status_code == 401
+            assert raw_client.get("/api/telemetry", headers={"X-Voider-Token": "wrong"}).status_code == 401
+            assert raw_client.get("/api/telemetry", headers={"X-Voider-Token": "test-secret-token"}).status_code == 200
+
+            main_mod.SESSION_TOKEN = ""
+            assert raw_client.get("/api/telemetry").status_code == 401
+            assert raw_client.get("/api/telemetry", headers={"X-Voider-Token": ""}).status_code == 401
     finally:
         main_mod.SESSION_TOKEN = orig_token
 
@@ -301,3 +309,70 @@ def test_mangodisk_storage_privacy_optimizations_and_history(client, tmp_path):
     hist = client.get("/api/history")
     assert hist.status_code == 200
     assert isinstance(hist.json(), list)
+
+
+def test_gemini_38_flash_thinking_config(monkeypatch):
+    import asyncio
+    import json
+    from backend import nlp as nlp_mod
+
+    captured: dict = {}
+
+    class _FakeResp:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "transcript": "pc is slow",
+                                            "answer": "Memory pressure detected.",
+                                            "intent": "diagnose_slow_pc",
+                                            "auto_execute": False,
+                                            "actions": [],
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, params=None, json=None):
+            captured["url"] = url
+            captured["params"] = params
+            captured["json"] = json
+            return _FakeResp()
+
+    monkeypatch.setattr(nlp_mod, "get_gemini_model", lambda: "gemini-3.8-flash")
+    monkeypatch.setattr(nlp_mod, "get_gemini_api_key", lambda: "test-key")
+    monkeypatch.setattr(nlp_mod.httpx, "AsyncClient", _FakeAsyncClient)
+
+    monkeypatch.setattr(nlp_mod, "_diagnose_from_digest", lambda q, d: ("", [], []))
+    res = asyncio.run(nlp_mod._query_gemini(None, b"audio-bytes", "audio/webm", {"ram": 72}, None))
+    assert res.source == "gemini"
+    assert res.transcript == "pc is slow"
+    assert "gemini-3.8-flash:generateContent" in captured["url"]
+    gen_cfg = captured["json"]["generationConfig"]
+    assert gen_cfg["thinkingConfig"] == {"thinkingLevel": "LOW"}
+    assert "temperature" not in gen_cfg
+

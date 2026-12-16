@@ -89,9 +89,8 @@ async def lifespan(_app: FastAPI):
 
 
 def require_session_token(x_voider_token: Optional[str] = Header(default=None)) -> None:
-    if not SESSION_TOKEN:
-        return
-    if not x_voider_token or not hmac.compare_digest(x_voider_token, SESSION_TOKEN):
+    # Always fail closed: missing server token or missing/mismatched client header returns 401.
+    if not SESSION_TOKEN or not x_voider_token or not hmac.compare_digest(x_voider_token, SESSION_TOKEN):
         raise HTTPException(status_code=401, detail="Invalid or missing Voider session token.")
 
 
