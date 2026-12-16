@@ -33,8 +33,51 @@ const IS_DEV = process.argv.includes("--dev") || process.env.NODE_ENV === "devel
 const START_IN_TRAY = process.argv.includes("--tray");
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
+let wakeServer = null;
+
+function notifyExistingInstanceWake() {
+  return new Promise((resolve) => {
+    const req = http.get("http://127.0.0.1:18421/wake", (res) => {
+      res.resume();
+      resolve(res.statusCode === 200);
+    });
+    req.on("error", () => resolve(false));
+    req.setTimeout(500, () => {
+      req.destroy();
+      resolve(false);
+    });
+  });
+}
+
+function startWakeServer() {
+  if (wakeServer) return;
+  try {
+    wakeServer = http.createServer((req, res) => {
+      if (req.url === "/wake") {
+        logMain("HTTP /wake received — bringing mainWindow to front");
+        if (mainWindow) {
+          bringMainWindowToFront();
+        } else {
+          createMainWindow();
+        }
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("ok");
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    wakeServer.on("error", () => {});
+    wakeServer.listen(18421, "127.0.0.1");
+  } catch {
+    // ignore wake server bind errors
+  }
+}
+
 if (!gotSingleInstanceLock) {
-  app.quit();
+  notifyExistingInstanceWake().finally(() => {
+    app.quit();
+  });
 }
 
 let mainWindow = null;
@@ -560,6 +603,7 @@ if (gotSingleInstanceLock) {
     const backendBoot = ensureBackendStarted();
     setupIpc();
     setupTray();
+    startWakeServer();
     await createMainWindow();
     await backendBoot;
     await createHudWindow();
@@ -575,6 +619,9 @@ if (gotSingleInstanceLock) {
   app.on("before-quit", () => {
     isQuitting = true;
     globalShortcut.unregisterAll();
+    if (wakeServer) {
+      try { wakeServer.close(); } catch {}
+    }
     if (hotkeyWatcherProc && !hotkeyWatcherProc.killed) {
       hotkeyWatcherProc.kill();
     }
