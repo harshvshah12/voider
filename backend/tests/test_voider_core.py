@@ -454,3 +454,10 @@ def test_gemini_503_fallback_and_key_redaction(monkeypatch):
     assert "SECRET_ABC" not in err_res.answer
     assert "key=[REDACTED]" in err_res.answer
 
+    avail = _try_fast_path("available optimizations")
+    assert avail is not None
+    assert avail.intent == "available_optimizations"
+    assert avail.action_plan is not None
+    assert avail.action_plan.auto_execute is False
+    assert len(avail.action_plan.items) >= 2
+

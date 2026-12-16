@@ -546,6 +546,56 @@ def _try_fast_path(query: str) -> Optional[NlpResponse]:
                 latency_ms=5,
             )
 
+        # 8. Available Optimizations Check
+        if any(
+            p in q
+            for p in (
+                "available optimization",
+                "available optimizations",
+                "recommended optimization",
+                "recommended optimizations",
+                "show optimizations",
+            )
+        ):
+            digest = _build_compact_digest()
+            ans, findings, recs = _diagnose_from_digest("slow lag disk clean game", digest)
+            existing_ids = {r.action_id for r in recs}
+            if "trim_working_sets" not in existing_ids:
+                recs.append(
+                    ActionPlanItem(
+                        action_id="trim_working_sets",
+                        label="Trim Idle Background RAM",
+                        description="Pages idle background app memory while keeping active and system processes untouched.",
+                        safety="safe",
+                        estimated_impact=f"~{max(120, int(snap.memory.standby_gb * 260))} MB",
+                    )
+                )
+            if "flush_dns" not in existing_ids:
+                recs.append(
+                    ActionPlanItem(
+                        action_id="flush_dns",
+                        label="Flush DNS Resolver Cache",
+                        description="Refreshes local Windows DNS resolver entries cleanly.",
+                        safety="elevated" if not snap.is_admin else "safe",
+                        estimated_impact="Fresh DNS cache",
+                    )
+                )
+            plan = _build_action_plan(
+                "Available System Optimizations",
+                "Select the optimizations you want to allow, then click Accept & Run.",
+                recs,
+                allow_auto=False,
+            )
+            return NlpResponse(
+                source="fast_path",
+                transcript=query,
+                answer=f"I scanned your system and prepared {len(recs)} available optimization(s) for review. {ans}",
+                intent="available_optimizations",
+                findings=findings,
+                action_plan=plan,
+                latency_ms=35,
+            )
+
     return None
 
 
